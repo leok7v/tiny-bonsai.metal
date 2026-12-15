@@ -1,0 +1,54 @@
+name: Bonsai
+options:
+  bundleIdPrefix: io.github.leok7v
+  xcodeVersion: "2700"
+  deploymentTarget:
+    macOS: "15.0"
+    iOS: "18.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: 692R843P25
+    CODE_SIGN_STYLE: Automatic
+    DEAD_CODE_STRIPPING: YES
+    EXCLUDED_ARCHS[sdk=macosx*]: x86_64
+    EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+    SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: "NO"
+    CLANG_ENABLE_OBJC_ARC: YES
+    SWIFT_VERSION: "5.0"
+    SWIFT_OBJC_BRIDGING_HEADER: bonsai.h
+    GENERATE_INFOPLIST_FILE: YES
+    GCC_OPTIMIZATION_LEVEL: "3"
+    OTHER_CFLAGS: -DNO_MAIN
+    OTHER_LDFLAGS: -framework Metal -framework Foundation
+  configs:
+    Debug:
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
+targets:
+  Bonsai:
+    type: application
+    supportedDestinations: [macOS, iOS]
+    sources:
+      - path: bonsai.swift
+      - path: bonsai.h
+      - path: bonsai.metal
+      - path: bonsai.c
+        compilerFlags: -x objective-c -fobjc-arc
+      - path: Ternary-Bonsai-2-2B-PTQ1_0.gguf
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.leok7v.bonsai.metal
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: "NO"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+schemes:
+  Bonsai:
+    build:
+      targets:
+        Bonsai: all
+    run:
+      config: Release
+    archive:
+      config: Release

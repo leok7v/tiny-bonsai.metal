@@ -1,0 +1,8 @@
+bonsai
+bonsai-app
+bonsai.metallib
+Bonsai.xcodeproj
+tmp/
+*.gguf
+*.ggxf
+.DS_Store
