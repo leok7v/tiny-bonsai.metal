@@ -1113,17 +1113,16 @@ static float random_unit(struct llm * m) {
 }
 
 static int32_t pick_random(struct llm * m, const float * logits, float top,
-                           float temp, float top_p) {
+                           float temp, float top_p, int32_t top_k) {
     int32_t n = 0, kept = 0, idx = 0;
     float total = 0, sum = 0;
     for (int32_t i = 0; i < (int32_t)m->md.vocab; i++) {
         const float p = expf((logits[i] - top) / temp);
-        if (p > 1e-6f) {
-            m->picks[n++] = (struct pick){ p, i };
-            total += p;
-        }
+        if (p > 1e-6f) { m->picks[n++] = (struct pick){ p, i }; }
     }
     qsort(m->picks, (size_t)n, sizeof *m->picks, pick_cmp);
+    n = top_k > 0 && top_k < n ? top_k : n;
+    for (int32_t i = 0; i < n; i++) { total += m->picks[i].p; }
     const float cut = (top_p > 0 && top_p < 1 ? top_p : 1) * total;
     while (kept < n && sum < cut) { sum += m->picks[kept++].p; }
     const float target = random_unit(m) * sum;
@@ -1133,10 +1132,10 @@ static int32_t pick_random(struct llm * m, const float * logits, float top,
 }
 
 int32_t llm_sample(struct llm * m, const float * logits, float temp,
-                   float top_p) {
+                   float top_p, int32_t top_k) {
     const int32_t best = pick_best(m, logits);
     return temp <= 0.0f ? best :
-           pick_random(m, logits, logits[best], temp, top_p);
+           pick_random(m, logits, logits[best], temp, top_p, top_k);
 }
 
 static void b_push(struct bytes * b, const void * d, size_t n) {
@@ -1165,7 +1164,8 @@ static size_t utf8_whole(const char * p, size_t n) {
 }
 
 static void chat_prompt(struct bytes * b, const char * const * roles,
-                        const char * const * contents, int32_t count) {
+                        const char * const * contents, int32_t count,
+                        bool think) {
     static const char * const nothink = "<think>\n\n</think>\n\n";
     for (int32_t i = 0; i < count; i++) {
         b_add(b, "<|im_start|>");
@@ -1176,7 +1176,7 @@ static void chat_prompt(struct bytes * b, const char * const * roles,
         b_add(b, "<|im_end|>\n");
     }
     b_add(b, "<|im_start|>assistant\n");
-    b_add(b, nothink);
+    b_add(b, think ? "<think>\n" : nothink);
 }
 
 static bool chat_feed(struct llm * m, const struct bytes * prompt) {
@@ -1192,27 +1192,102 @@ static bool chat_feed(struct llm * m, const struct bytes * prompt) {
     return fed;
 }
 
+static const char * const out_of_time =
+    "\n\nOkay, I am out of time to think. Let me give the final answer "
+    "based on what I have worked out so far.\n</think>\n\n";
+
+struct turn {
+    struct bytes * text;
+    size_t sent;
+    int32_t * counts;
+    int32_t thought;
+    bool thinking;
+};
+
+static void penalize(struct llm * m, const struct llm_reply * r,
+                     const int32_t * counts) {
+    const float repeat = r->repetition_penalty > 0 ? r->repetition_penalty
+                                                   : 1.0f;
+    const bool any = counts && (r->presence_penalty != 0 ||
+                     r->frequency_penalty != 0 || repeat != 1.0f);
+    for (int32_t i = 0; any && i < (int32_t)m->md.vocab; i++) {
+        if (counts[i] > 0) {
+            const float l = m->logits[i];
+            m->logits[i] = (l > 0 ? l / repeat : l * repeat) -
+                           r->presence_penalty -
+                           r->frequency_penalty * (float)counts[i];
+        }
+    }
+}
+
+static bool turn_send(const struct llm_reply * r, struct turn * t) {
+    const size_t whole = utf8_whole(t->text->data, t->text->len);
+    const bool alive = whole == t->sent ||
+                       r->sink(r->context, t->text->data + t->sent,
+                               (int32_t)(whole - t->sent));
+    t->sent = whole;
+    return alive;
+}
+
+static bool think_close(struct llm * m, const struct llm_reply * r,
+                        struct turn * t, const char * close) {
+    const int32_t n = llm_encode(m, close, m->ids, m->capacity);
+    const bool fed = n <= m->capacity && llm_feed(m, m->ids, n, m->logits);
+    t->thinking = false;
+    if (fed) { b_add(t->text, close); }
+    return fed && turn_send(r, t);
+}
+
+static bool think_spent(const struct llm_reply * r, const struct turn * t) {
+    const bool line = t->text->len > 0 &&
+                      t->text->data[t->text->len - 1] == '\n';
+    const bool soft = r->think_soft > 0 && t->thought >= r->think_soft &&
+                      line;
+    const bool hard = r->think_hard > 0 && t->thought >= r->think_hard;
+    return t->thinking && (soft || hard);
+}
+
+static bool turn_take(struct llm * m, const struct llm_reply * r,
+                      struct turn * t, int32_t tok) {
+    char piece[256];
+    const int32_t n = llm_text(m, tok, piece, sizeof piece);
+    b_push(t->text, piece, (size_t)n);
+    if (t->counts) { t->counts[tok]++; }
+    t->thinking = t->thinking && strcmp(piece, "</think>") != 0;
+    t->thought += t->thinking ? 1 : 0;
+    return turn_send(r, t) &&
+           (!think_spent(r, t) || think_close(m, r, t, out_of_time));
+}
+
+static int32_t turn_next(struct llm * m, const struct llm_reply * r,
+                         struct turn * t) {
+    penalize(m, r, t->counts);
+    const int32_t tok = llm_sample(m, m->logits, r->temperature, r->top_p,
+                                   r->top_k);
+    const bool cut = t->thinking && llm_end(m, tok) &&
+                     think_close(m, r, t, "</think>\n\n");
+    return cut ? turn_next(m, r, t) : tok;
+}
+
 static int32_t chat_reply(struct llm * m, const struct llm_reply * r,
                           struct bytes * text) {
-    char piece[256];
-    size_t sent = 0;
+    struct turn t = { .text = text, .thinking = r->think,
+                      .counts = calloc(m->md.vocab, sizeof(int32_t)) };
     int32_t made = 0;
-    int32_t tok = llm_sample(m, m->logits, r->temperature, r->top_p);
     bool alive = true;
     b_add(text, "");
+    int32_t tok = turn_next(m, r, &t);
     while (alive && made < r->limit && !llm_end(m, tok) &&
            llm_feed(m, &tok, 1, m->logits)) {
-        b_push(text, piece, (size_t)llm_text(m, tok, piece, sizeof piece));
-        const size_t whole = utf8_whole(text->data, text->len);
-        alive = whole == sent || r->sink(r->context, text->data + sent,
-                                         (int32_t)(whole - sent));
-        sent = whole;
-        tok = llm_sample(m, m->logits, r->temperature, r->top_p);
+        alive = turn_take(m, r, &t, tok);
+        tok = turn_next(m, r, &t);
         made++;
     }
-    if (alive && text->len > sent) {
-        r->sink(r->context, text->data + sent, (int32_t)(text->len - sent));
+    if (alive && text->len > t.sent) {
+        r->sink(r->context, text->data + t.sent,
+                (int32_t)(text->len - t.sent));
     }
+    free(t.counts);
     return made;
 }
 
@@ -1232,7 +1307,7 @@ int32_t llm_chat(struct llm * m, const char * const * roles,
                  const struct llm_reply * r) {
     struct bytes prompt = { 0 }, text = { 0 };
     int32_t made = -1;
-    chat_prompt(&prompt, roles, contents, count);
+    chat_prompt(&prompt, roles, contents, count, r->think);
     if (chat_feed(m, &prompt)) {
         made = chat_reply(m, r, &text);
         chat_end_turn(m, &text);
@@ -1240,6 +1315,105 @@ int32_t llm_chat(struct llm * m, const char * const * roles,
     free(prompt.data);
     free(text.data);
     return made;
+}
+
+struct state_head {
+    char magic[8];
+    uint32_t key;
+    int32_t position;
+    uint64_t model;
+    uint64_t fed;
+};
+
+static uint64_t kv_bytes(const struct llm * m, int32_t position) {
+    return (uint64_t)position * m->md.kv * 2;
+}
+
+static uint64_t state_bytes(const struct llm * m, int32_t position,
+                            uint64_t fed) {
+    uint64_t total = sizeof(struct state_head) + fed +
+                     (m->gdn_end - m->gdn_begin);
+    for (uint32_t l = 0; l < m->md.layers; l++) {
+        total += m->ldesc[l].recurrent ? 0 : 2 * kv_bytes(m, position);
+    }
+    return total;
+}
+
+static bool blob_io(FILE * f, uint8_t * p, uint64_t size, bool saving) {
+    return (saving ? fwrite(p, 1, size, f) : fread(p, 1, size, f)) == size;
+}
+
+static bool state_io(struct llm * m, FILE * f, int32_t position,
+                     bool saving) {
+    uint8_t * mem = (uint8_t *)((__bridge Gpu *)m->gpu).mem.contents;
+    const uint64_t rows = kv_bytes(m, position);
+    const bool scans = blob_io(f, mem + m->gdn_begin,
+                               m->gdn_end - m->gdn_begin, saving);
+    uint32_t l = 0;
+    while (scans && l < m->md.layers && (m->ldesc[l].recurrent ||
+           (blob_io(f, mem + m->ldesc[l].keys_s, rows, saving) &&
+            blob_io(f, mem + m->ldesc[l].vals_s, rows, saving)))) {
+        l++;
+    }
+    return scans && l == m->md.layers;
+}
+
+static struct state_head state_head_of(const struct llm * m,
+                                       const char * key) {
+    const struct state_head h = {
+        .magic = "bonsai1",
+        .key = hash((const uint8_t *)key, (int32_t)strlen(key)),
+        .position = m->position, .model = m->size, .fed = m->fed.len };
+    return h;
+}
+
+bool llm_state_save(struct llm * m, const char * path, const char * key) {
+    const struct state_head head = state_head_of(m, key);
+    FILE * f = fopen(path, "wb");
+    const bool written = f && fwrite(&head, sizeof head, 1, f) == 1 &&
+        (head.fed == 0 || fwrite(m->fed.data, 1, head.fed, f) == head.fed) &&
+        state_io(m, f, head.position, true);
+    const bool closed = f && fclose(f) == 0;
+    if (f && !(written && closed)) { remove(path); }
+    return written && closed;
+}
+
+static bool state_fits(const struct llm * m, const struct state_head * h,
+                       const char * key, FILE * f) {
+    const struct state_head want = state_head_of(m, key);
+    struct stat st = { 0 };
+    return fstat(fileno(f), &st) == 0 &&
+           memcmp(h->magic, want.magic, sizeof h->magic) == 0 &&
+           h->key == want.key && h->model == want.model &&
+           h->position >= 0 && h->position <= m->capacity &&
+           h->fed < (uint64_t)st.st_size &&
+           state_bytes(m, h->position, h->fed) == (uint64_t)st.st_size;
+}
+
+static bool state_read(struct llm * m, FILE * f,
+                       const struct state_head * h) {
+    char * text = malloc((size_t)h->fed + 1);
+    llm_reset(m);
+    const bool read = text && fread(text, 1, (size_t)h->fed, f) == h->fed &&
+                      state_io(m, f, h->position, false);
+    if (read) {
+        b_push(&m->fed, text, (size_t)h->fed);
+        m->position = h->position;
+    } else {
+        llm_reset(m);
+    }
+    free(text);
+    return read;
+}
+
+bool llm_state_load(struct llm * m, const char * path, const char * key) {
+    struct state_head head = { 0 };
+    FILE * f = fopen(path, "rb");
+    const bool loaded = f && fread(&head, sizeof head, 1, f) == 1 &&
+                        state_fits(m, &head, key, f) &&
+                        state_read(m, f, &head);
+    if (f) { fclose(f); }
+    return loaded;
 }
 
 static double now_s(void) {
@@ -1344,9 +1518,13 @@ static int run_prompt(struct llm * m, int argc, const char ** argv) {
     const char * role = "user";
     const char * prompt = opt(argc, argv, "--prompt",
                               "What is the capital of France?");
+    const int32_t think = opt_int(argc, argv, "--think", "0");
     const struct llm_reply r = {
         .temperature = (float)atof(opt(argc, argv, "--temp", "0")),
         .top_p = 0.8f,
+        .repetition_penalty = 1.0f,
+        .think = think > 0,
+        .think_hard = think,
         .limit = opt_int(argc, argv, "--limit", "512"),
         .sink = put_sink
     };
@@ -1361,7 +1539,7 @@ int main(int argc, const char ** argv) {
     int st = 1;
     if (!m) {
         say("usage: bonsai model.gguf [--prompt text | --bench] [--depth n] "
-            "[--rounds n] [--temp f] [--limit n] [--context n]");
+            "[--rounds n] [--temp f] [--limit n] [--context n] [--think n]");
     } else if (opt_at(argc, argv, "--bench") < argc) {
         st = llm_bench(m, opt_int(argc, argv, "--depth", "0"),
                        opt_int(argc, argv, "--rounds", "3"));

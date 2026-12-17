@@ -6,3 +6,4 @@ tmp/
 *.gguf
 *.ggxf
 .DS_Store
+tests

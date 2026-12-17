@@ -12,6 +12,7 @@ bonsai.h       C API (llm_open, llm_feed, llm_chat, llm_bench, ...)
 bonsai.c       GGUF loader, BPE tokenizer, sampler, Metal ICB host, CLI
 bonsai.metal   PTQ1_0 + Qwen3.5 GDN/Attention/Hadamard kernels + ICB encoder
 bonsai.swift   SwiftUI app for macOS and iOS
+tests.c        tests; it includes bonsai.c
 Makefile       CLI, macOS app, iOS install/bench, Xcode generation
 project.yml    XcodeGen spec (macOS + iOS)
 ```
@@ -23,12 +24,21 @@ a library.
 
 ```sh
 make check                    # builds bonsai + bonsai.metallib, runs smoke tests
+make test                     # tests.c: sampler, parser, chat, thought, state cache
 ./bonsai Ternary-Bonsai-2-2B-PTQ1_0.gguf --prompt "What is the capital of France?"
+./bonsai Ternary-Bonsai-2-2B-PTQ1_0.gguf --prompt "17 * 23?" --think 200
 ./bonsai Ternary-Bonsai-2-2B-PTQ1_0.gguf --bench --rounds 3
 make mac                      # builds and launches bonsai-app (SwiftUI)
 ```
 
 Works with both `.gguf` and `.ggxf` files for Bonsai 2 2B and 4B (`PTQ1_0`).
+
+`struct llm_reply` takes `top_k`, `presence_penalty`, `frequency_penalty`
+and `repetition_penalty`. With `think` set the model thinks first, and the
+reply holds the thought up to `</think>`. `think_soft` closes the thought at
+the first new line after that many tokens, `think_hard` at that many.
+`llm_state_save` and `llm_state_load` keep a long prefix in a file, so a
+later prompt that starts with it does not read it again.
 
 ## Xcode project (macOS and iOS)
 

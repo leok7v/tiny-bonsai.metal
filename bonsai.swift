@@ -132,7 +132,9 @@ final class Chat {
             }
         }
         var req = llm_reply(
-            temperature: 0.7, top_p: 0.8, limit: 2048,
+            temperature: 0.7, top_p: 0.8, top_k: 0, presence_penalty: 0,
+            frequency_penalty: 0, repetition_penalty: 1, think: false,
+            think_soft: 0, think_hard: 0, limit: 2048,
             sink: { ctx, text, len in
                 let s = Unmanaged<Sink>.fromOpaque(ctx!).takeUnretainedValue()
                 let bytes = UnsafeRawBufferPointer(start: text,

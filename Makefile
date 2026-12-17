@@ -30,6 +30,13 @@ bonsai-app: bonsai.swift bonsai.c bonsai.h bonsai.metallib
 	swiftc -O -swift-version 5 -parse-as-library -import-objc-header \
 	    bonsai.h bonsai.swift tmp/bonsai.o -o $@ $(LIBS)
 
+tests: tests.c bonsai.c bonsai.h bonsai.metallib
+	$(CC) $(CFLAGS) -o $@ tests.c $(LIBS)
+
+test: tests $(MODEL)
+	mkdir -p tmp
+	./tests $(MODEL)
+
 check: bonsai $(MODEL)
 	./bonsai $(MODEL) --prompt "2+2=" | grep -q '4'
 	./bonsai $(MODEL) --prompt "What is the capital of France?" | grep -q Paris
@@ -60,6 +67,6 @@ bench: install
 	    --terminate-existing $(BUNDLE) --bench $(IDLE) $(DEPTHS)
 
 clean:
-	rm -rf bonsai bonsai-app bonsai.metallib Bonsai.xcodeproj tmp
+	rm -rf bonsai bonsai-app tests bonsai.metallib Bonsai.xcodeproj tmp
 
-.PHONY: all check ladder mac xcode install ios bench clean
+.PHONY: all test check ladder mac xcode install ios bench clean
