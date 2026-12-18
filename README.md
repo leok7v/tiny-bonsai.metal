@@ -65,22 +65,20 @@ make ios                      # build, install, and launch on connected iOS devi
 make bench                    # run on-device --bench over devicectl
 ```
 
-## Speed and memory (M5 Max, ctx 8192, depth 0)
+## Speed and memory
 
-| Model (`PTQ1_0`) | ICB ops | pp512 | tg128 | RSS | Footprint |
-|---|--:|--:|--:|--:|--:|
-| Bonsai 2 2B | 442 | 2,859–2,974 t/s | 256–296 t/s | 177 MiB | 290 MiB |
-| Bonsai 2 4B | 612 | 1,103–1,146 t/s | 156–158 t/s | 381 MiB | 495 MiB |
-
-On iPhone, Bonsai 2 2B with the same settings, one quick run each:
+Bonsai 2 2B at depth 0, context 8192, in tokens a second: pp512 reads a
+prompt of 512 tokens, tg128 writes 128 tokens.
 
 | Device | pp512 | tg128 | Footprint |
 |---|--:|--:|--:|
-| iPhone 16e (A18) | ~350 t/s | ~45 t/s | 194 MiB |
-| iPhone 12 mini (A14) | 137-165 t/s | 26-35 t/s | 175 MiB |
+| MacBook Pro, M5 Max | 3,381 | 321 | 290 MiB |
+| iPhone 16e, A18 | 351 | 44.9 | 194 MiB |
+| iPad mini 6, A15 | 300 | 40.1 | 176 MiB |
+| iPhone 12 mini, A14 | 166 | 31.6 | 175 MiB |
 
-The A14 slows down as it warms up. The A13 and older do not work: the
-prefill kernels need SIMD-group matrices, which start with the A14.
+Each cell is the median of 10 rounds: 2 runs of 5 after a warm-up round,
+with the device idle before each run.
 
 ## Credits
 
