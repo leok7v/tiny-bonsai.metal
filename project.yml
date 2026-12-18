@@ -24,6 +24,18 @@ settings:
     Debug:
       SWIFT_OPTIMIZATION_LEVEL: "-O"
 targets:
+  bonsai4:
+    type: metal-library
+    supportedDestinations: [macOS, iOS]
+    sources:
+      - path: bonsai4.metal
+    deploymentTarget:
+      macOS: "26.0"
+      iOS: "26.0"
+    settings:
+      base:
+        MTL_LANGUAGE_REVISION: Metal40
+        SKIP_INSTALL: YES
   Bonsai:
     type: application
     supportedDestinations: [macOS, iOS]
@@ -35,6 +47,13 @@ targets:
         compilerFlags: -x objective-c -fobjc-arc
       - path: Ternary-Bonsai-2-2B-PTQ1_0.gguf
         buildPhase: resources
+    dependencies:
+      - target: bonsai4
+        link: false
+        embed: true
+        codeSign: false
+        copy:
+          destination: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.leok7v.bonsai.metal

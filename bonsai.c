@@ -98,6 +98,7 @@ struct llm {
     struct ModelDesc md;
     struct LayerDesc * ldesc;
     uint32_t dec_ops, last_pre_rows;
+    bool tensor;
     void * gpu;
     struct pick * picks;
     struct bytes fed;
@@ -334,7 +335,34 @@ static NSString * exe_dir(void) {
     return path ? [path stringByDeletingLastPathComponent] : @".";
 }
 
-static id<MTLLibrary> load_lib(id<MTLDevice> dev) {
+static bool tensor_wanted(id<MTLDevice> dev, bool tensor) {
+    bool wanted = false;
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+        wanted = tensor && [dev supportsFamily:MTLGPUFamilyApple10];
+    }
+    return wanted;
+}
+
+static id<MTLLibrary> lib_tensor(id<MTLDevice> dev) {
+    NSError * err = nil;
+    NSString * bundled = [[NSBundle mainBundle] pathForResource:@"bonsai4"
+                                                        ofType:@"metallib"];
+    NSArray<NSString *> * paths = @[
+        bundled ? bundled : @"bonsai4.metallib",
+        @"bonsai4.metallib",
+        [exe_dir() stringByAppendingPathComponent:@"bonsai4.metallib"]
+    ];
+    id<MTLLibrary> lib = nil;
+    for (NSUInteger i = 0; !lib && i < paths.count; i++) {
+        lib = lib_at(dev, paths[i], &err);
+    }
+    if (!lib) {
+        say("bonsai: no bonsai4.metallib, the simdgroup prefill runs");
+    }
+    return lib;
+}
+
+static id<MTLLibrary> load_lib(id<MTLDevice> dev, bool * tensor) {
     NSError * err = nil;
     NSString * dir = exe_dir();
     NSArray<NSString *> * paths = @[
@@ -343,7 +371,9 @@ static id<MTLLibrary> load_lib(id<MTLDevice> dev) {
         @"bonsai.metal",
         [dir stringByAppendingPathComponent:@"bonsai.metal"]
     ];
-    id<MTLLibrary> lib = lib_default(dev);
+    id<MTLLibrary> lib = tensor_wanted(dev, *tensor) ? lib_tensor(dev) : nil;
+    *tensor = lib != nil;
+    lib = lib ? lib : lib_default(dev);
     for (NSUInteger i = 0; !lib && i < paths.count; i++) {
         lib = lib_at(dev, paths[i], &err);
     }
@@ -499,7 +529,7 @@ static uint32_t gpu_plan_decode(Gpu * g) {
 static bool gpu_open(struct llm * m, uint64_t mem_bytes) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        id<MTLLibrary> lib = dev ? load_lib(dev) : nil;
+        id<MTLLibrary> lib = dev ? load_lib(dev, &m->tensor) : nil;
         if (!lib) { say("bonsai: metal init failed"); }
         Gpu * g = lib ? gpu_make(m, dev, lib, mem_bytes) : nil;
         if (g) {
@@ -790,9 +820,11 @@ static const uint8_t * map_file(const char * path, size_t * size) {
     return map == MAP_FAILED ? NULL : map;
 }
 
-struct llm * llm_open(const char * path, int32_t context) {
+static struct llm * open_with(const char * path, int32_t context,
+                              bool tensor) {
     struct llm * m = calloc(1, sizeof *m);
     if (m) {
+        m->tensor = tensor;
         m->rng = 0x9E3779B97F4A7C15ull;
         m->file = map_file(path, &m->size);
         const bool parsed = m->file && gguf_parse(m);
@@ -803,6 +835,10 @@ struct llm * llm_open(const char * path, int32_t context) {
         }
     }
     return m;
+}
+
+struct llm * llm_open(const char * path, int32_t context) {
+    return open_with(path, context, true);
 }
 
 void llm_close(struct llm * m) {
@@ -1477,9 +1513,10 @@ int32_t llm_bench(struct llm * m, int32_t depth, int32_t rounds) {
     uint64_t foot = 0, rss = 0;
     bench_ids(deep, deep ? depth : 0, 2000, 53);
     mem_mib(&foot, &rss);
-    printf("bonsai.metal %s ctx %d ops %u  rss %llu MiB  "
-           "footprint %llu MiB\n",
-           g.dev.name.UTF8String, m->capacity, m->dec_ops, rss, foot);
+    printf("bonsai.metal %s %s ctx %d ops %u  rss %llu MiB  "
+           "footprint %llu MiB\n", g.dev.name.UTF8String,
+           m->tensor ? "tensor" : "simdgroup", m->capacity, m->dec_ops, rss,
+           foot);
     int32_t r = 0;
     while (r <= rounds && bench_round(m, deep, deep ? depth : 0,
                                       r == 0 ? "warm " : "")) {
@@ -1535,11 +1572,13 @@ static int run_prompt(struct llm * m, int argc, const char ** argv) {
 
 int main(int argc, const char ** argv) {
     const int context = opt_int(argc, argv, "--context", "8192");
-    struct llm * m = argc > 1 ? llm_open(argv[1], context) : NULL;
+    const bool tensor = opt_at(argc, argv, "--no-tensor") >= argc;
+    struct llm * m = argc > 1 ? open_with(argv[1], context, tensor) : NULL;
     int st = 1;
     if (!m) {
         say("usage: bonsai model.gguf [--prompt text | --bench] [--depth n] "
-            "[--rounds n] [--temp f] [--limit n] [--context n] [--think n]");
+            "[--rounds n] [--temp f] [--limit n] [--context n] [--think n] "
+            "[--no-tensor]");
     } else if (opt_at(argc, argv, "--bench") < argc) {
         st = llm_bench(m, opt_int(argc, argv, "--depth", "0"),
                        opt_int(argc, argv, "--rounds", "3"));

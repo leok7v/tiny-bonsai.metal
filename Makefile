@@ -11,12 +11,16 @@ DEVICE ?= $(shell xcrun devicectl list devices | \
 IDLE   ?= 0
 DEPTHS ?= 0
 
-all: bonsai bonsai.metallib
+all: bonsai bonsai.metallib bonsai4.metallib
 
 bonsai.metallib: bonsai.metal
 	xcrun -sdk macosx metal -O2 -o $@ $<
 
-bonsai: bonsai.c bonsai.h bonsai.metallib
+bonsai4.metallib: bonsai4.metal bonsai.metal
+	-xcrun -sdk macosx metal -std=metal4.0 -O2 -o $@ $< || \
+	    echo "no Metal 4: the simdgroup prefill runs"
+
+bonsai: bonsai.c bonsai.h bonsai.metallib bonsai4.metallib
 	$(CC) $(CFLAGS) -o $@ bonsai.c $(LIBS)
 
 $(MODEL):
@@ -24,13 +28,13 @@ $(MODEL):
 	else curl -fL --retry 5 -C - -o $@ \
 	    https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/main/$@; fi
 
-bonsai-app: bonsai.swift bonsai.c bonsai.h bonsai.metallib
+bonsai-app: bonsai.swift bonsai.c bonsai.h bonsai.metallib bonsai4.metallib
 	mkdir -p tmp
 	$(CC) $(CFLAGS) -DNO_MAIN -c -o tmp/bonsai.o bonsai.c
 	swiftc -O -swift-version 5 -parse-as-library -import-objc-header \
 	    bonsai.h bonsai.swift tmp/bonsai.o -o $@ $(LIBS)
 
-tests: tests.c bonsai.c bonsai.h bonsai.metallib
+tests: tests.c bonsai.c bonsai.h bonsai.metallib bonsai4.metallib
 	$(CC) $(CFLAGS) -o $@ tests.c $(LIBS)
 
 test: tests $(MODEL)
@@ -51,7 +55,7 @@ mac: bonsai-app $(MODEL)
 xcode: $(MODEL)
 	xcodegen generate --quiet
 
-install: bonsai.c bonsai.h bonsai.metal bonsai.swift project.yml $(MODEL)
+install: bonsai.c bonsai.h bonsai.metal bonsai4.metal bonsai.swift project.yml $(MODEL)
 	xcodegen generate --quiet
 	xcodebuild -project Bonsai.xcodeproj -scheme Bonsai \
 	    -configuration Release -destination generic/platform=iOS \
@@ -67,6 +71,6 @@ bench: install
 	    --terminate-existing $(BUNDLE) --bench $(IDLE) $(DEPTHS)
 
 clean:
-	rm -rf bonsai bonsai-app tests bonsai.metallib Bonsai.xcodeproj tmp
+	rm -rf bonsai bonsai-app tests bonsai.metallib bonsai4.metallib Bonsai.xcodeproj tmp
 
 .PHONY: all test check ladder mac xcode install ios bench clean

@@ -529,10 +529,12 @@ static int32_t checks_run(struct model * t) {
     return failed;
 }
 
-static int32_t model_run(const char * path) {
-    struct model t = { .m = llm_open(path, 4096), .path = path };
+static int32_t model_run(const char * path, bool tensor) {
+    struct model t = { .m = open_with(path, 4096, tensor), .path = path };
     int32_t failed = 0;
     if (t.m != NULL) {
+        printf("model checks, %s prefill\n",
+               t.m->tensor ? "tensor" : "simdgroup");
         t.logits = malloc((size_t)llm_vocab(t.m) * sizeof(float));
         t.other = malloc((size_t)llm_vocab(t.m) * sizeof(float));
         t.ids = malloc((size_t)llm_capacity(t.m) * sizeof(int32_t));
@@ -549,8 +551,9 @@ static int32_t model_run(const char * path) {
 }
 
 int main(int argc, const char * argv[]) {
-    const int32_t failed = units_run() +
-                           model_run(argc > 1 ? argv[1] : "");
+    const char * path = argc > 1 ? argv[1] : "";
+    const int32_t failed = units_run() + model_run(path, false) +
+                           model_run(path, true);
     printf("tests: %d failed\n", failed);
     return failed == 0 ? 0 : 1;
 }

@@ -1,6 +1,7 @@
 bonsai
 bonsai-app
 bonsai.metallib
+bonsai4.metallib
 Bonsai.xcodeproj
 tmp/
 *.gguf

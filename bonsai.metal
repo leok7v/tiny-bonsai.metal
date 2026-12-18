@@ -1,4 +1,11 @@
 #include <metal_stdlib>
+#ifndef TENSOR
+#define TENSOR 0
+#endif
+#if TENSOR
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 enum KernelId : uint {
@@ -368,6 +375,132 @@ inline void simd_mm_slice64(threadgroup const half * sa,
     }
 }
 
+#if TENSOR
+
+inline short trit_pos(short b, short n) {
+    return b < 16 ? b + 16 * n : b < 24 ? 80 + (b - 16) + 8 * n :
+           120 + (b - 24) + 2 * n;
+}
+
+inline void i8_quad(device const uchar * p, threadgroup int8_t * out,
+                    short stride, short count) {
+    ushort4 q = ushort4(*(device const uchar4 *)p);
+    for (short n = 0; n < count; n++) {
+        const ushort4 w = q * 3;
+        *(threadgroup char4 *)(out + n * stride) =
+            char4(short4(w >> 8) - 1);
+        q = w & 0xff;
+    }
+}
+
+inline void i8_weights(device const uchar * row, threadgroup int8_t * sw,
+                       threadgroup float * wsc, short r, short half_) {
+    threadgroup int8_t * out = sw + r * 128;
+    if (half_ == 0) {
+        for (short g = 0; g < 4; g++) {
+            i8_quad(row + 4 * g, out + 4 * g, 16, 5);
+        }
+        wsc[r] = (float)(*(device const half *)(row + 26));
+    } else {
+        i8_quad(row + 16, out + 80, 8, 5);
+        i8_quad(row + 20, out + 84, 8, 5);
+        ushort2 q = ushort2(row[24], row[25]);
+        for (short n = 0; n < 4; n++) {
+            const ushort2 w = q * 3;
+            *(threadgroup char2 *)(out + 120 + 2 * n) =
+                char2(short2(w >> 8) - 1);
+            q = w & 0xff;
+        }
+    }
+}
+
+inline void i8_tokens(device const float * x, threadgroup int8_t * sx,
+                      threadgroup float * xsc, short t, short half_,
+                      bool live) {
+    device const float4 * x4 = (device const float4 *)(x + half_ * 64);
+    float4 v[16];
+    float4 most4 = 0.0f;
+    for (short i = 0; i < 16; i++) {
+        v[i] = live ? x4[i] : 0.0f;
+        most4 = max(most4, fabs(v[i]));
+    }
+    float most = max(max(most4.x, most4.y), max(most4.z, most4.w));
+    most = max(most, simd_shuffle_xor(most, 1));
+    const float inverse = most > 0.0f ? 127.0f / most : 0.0f;
+    threadgroup char4 * out = (threadgroup char4 *)(sx + t * 128 + half_ * 64);
+    for (short i = 0; i < 16; i++) {
+        out[i] = char4(rint(v[i] * inverse));
+    }
+    if (half_ == 0) {
+        xsc[t] = most / 127.0f;
+    }
+}
+
+kernel void k_gemm(OP_ARGS,
+                   threadgroup uchar * shmem [[threadgroup(0)]],
+                   uint3 tgpig [[threadgroup_position_in_grid]],
+                   ushort tiitg [[thread_index_in_threadgroup]]) {
+    const int K = (int)op.p0;
+    const int M = (int)op.p1;
+    const int N = (int)run.rows;
+    const int r0 = (int)tgpig.y * 64;
+    const int r1 = (int)tgpig.x * 64;
+    threadgroup int8_t * sw = (threadgroup int8_t *)shmem;
+    threadgroup int8_t * sx = sw + 64 * 128;
+    threadgroup float * wsc = (threadgroup float *)(sx + 64 * 128);
+    threadgroup float * xsc = wsc + 64;
+    const short r = tiitg / 2;
+    const short half_ = tiitg % 2;
+    const ulong rowBytes = (ulong)(K / 128) * 28;
+    device const uchar * wrow = weights + op.woff +
+                                rowBytes * (ulong)min(r0 + r, M - 1);
+    device const float * xrow = (device const float *)(mem + op.a) +
+                                (ulong)min(r1 + r, N - 1) * K;
+    const bool live = r1 + r < N;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        64, 64, 128, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> mm;
+    auto tA = tensor<threadgroup int8_t, extents<int32_t, 128, 64>,
+                     tensor_inline>(sx, extents<int32_t, 128, 64>());
+    auto tB = tensor<threadgroup int8_t, extents<int32_t, 128, 64>,
+                     tensor_inline>(sw, extents<int32_t, 128, 64>());
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tA),
+                                                    decltype(tB), int>();
+    float acc[32];
+    ushort wi[32];
+    ushort xi[32];
+    for (ushort i = 0; i < 32; i++) {
+        acc[i] = 0.0f;
+        const auto at = cT.get_multidimensional_index(i);
+        wi[i] = (ushort)at[0];
+        xi[i] = (ushort)at[1];
+    }
+    for (int kb = 0; kb < K / 128; kb++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        i8_weights(wrow + (ulong)kb * 28, sw, wsc, r, half_);
+        i8_tokens(xrow + kb * 128, sx, xsc, r, half_, live);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mm.run(tA, tB, cT);
+        for (ushort i = 0; i < 32; i++) {
+            acc[i] += (float)cT[i] * wsc[wi[i]] * xsc[xi[i]];
+        }
+    }
+    device float * dst = (device float *)(mem + op.b);
+    for (ushort i = 0; i < cT.get_capacity(); i++) {
+        if (cT.is_valid_element(i)) {
+            const auto at = cT.get_multidimensional_index(i);
+            const int o = r0 + at[0];
+            const int t = r1 + at[1];
+            if (o < M && t < N) {
+                dst[(ulong)t * M + o] = acc[i];
+            }
+        }
+    }
+}
+
+#else
+
 kernel void k_gemm(OP_ARGS,
                    threadgroup uchar * shmem [[threadgroup(0)]],
                    uint3 tgpig [[threadgroup_position_in_grid]],
@@ -449,6 +582,8 @@ kernel void k_gemm(OP_ARGS,
         }
     }
 }
+
+#endif
 
 kernel void k_f32_gemm(OP_ARGS,
                        uint3 tgpig [[threadgroup_position_in_grid]],
@@ -1125,6 +1260,8 @@ kernel void k_silu_mul(OP_ARGS, uint gid [[thread_position_in_grid]]) {
     }
 }
 
+constant uint GEMM_SHMEM = TENSOR ? 16896 : 16384;
+
 struct Emitter {
     device Op * ops;
     uint idx;
@@ -1146,7 +1283,7 @@ struct Emitter {
         if (rows == 1) {
             push(K_GEMV, o, (M + 3) / 4, 1, 32, 0, barrier);
         } else {
-            push(K_GEMM, o, (rows + 63) / 64, (M + 63) / 64, 128, 16384,
+            push(K_GEMM, o, (rows + 63) / 64, (M + 63) / 64, 128, GEMM_SHMEM,
                  barrier);
         }
     }

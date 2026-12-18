@@ -11,6 +11,7 @@ No dependencies beyond Metal, Foundation, and SwiftUI.
 bonsai.h       C API (llm_open, llm_feed, llm_chat, llm_bench, ...)
 bonsai.c       GGUF loader, BPE tokenizer, sampler, Metal ICB host, CLI
 bonsai.metal   PTQ1_0 + Qwen3.5 GDN/Attention/Hadamard kernels + ICB encoder
+bonsai4.metal  the same kernels with the Metal 4 tensor prefill
 bonsai.swift   SwiftUI app for macOS and iOS
 tests.c        tests; it includes bonsai.c
 Makefile       CLI, macOS app, iOS install/bench, Xcode generation
@@ -72,13 +73,18 @@ prompt of 512 tokens, tg128 writes 128 tokens.
 
 | Device | pp512 | tg128 | Footprint |
 |---|--:|--:|--:|
-| MacBook Pro, M5 Max | 3,381 | 321 | 290 MiB |
+| MacBook Pro, M5 Max | 7,533 | 320 | 290 MiB |
 | iPhone 16e, A18 | 351 | 44.9 | 194 MiB |
 | iPad mini 6, A15 | 300 | 40.1 | 176 MiB |
 | iPhone 12 mini, A14 | 166 | 31.6 | 175 MiB |
 
 Each cell is the median of 10 rounds: 2 runs of 5 after a warm-up round,
 with the device idle before each run.
+
+On an Apple10 GPU (M5) with macOS 26 or iOS 26, prefill multiplies int8
+by int8 on the Neural Accelerators through Metal 4 tensor ops, from
+`bonsai4.metallib`. Other GPUs run the simdgroup kernels of
+`bonsai.metallib`. `--no-tensor` runs those on an M5 too: 3,381 t/s.
 
 ## Credits
 
