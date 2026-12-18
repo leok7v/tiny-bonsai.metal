@@ -18,7 +18,7 @@ enum {
     BLOCK = 128, BLOCK_BYTES = 28, F32 = 0, PTQ1_0 = 143, STRING = 8,
     ARRAY = 9, I32 = 5, SCALARS = 13, HEADER = 24, WORD = 256, WIDTHS = 8,
     CONTEXT = 65536, READ = 512, WRITE = 128, CHUNK = 128, MAX_OPS = 1024,
-    K_COUNT = 21
+    K_COUNT = 22
 };
 
 static const int32_t scalar_sz[SCALARS] = { 1,1,2,2,4,4,4,1,0,0,8,8,8 };
@@ -30,7 +30,7 @@ static const char * const k_names[K_COUNT] = {
     "k_rms_rows", "k_rms_rows_silu", "k_l2_rows",
     "k_gdn_gate", "k_gdn_conv", "k_gdn_scan",
     "k_split_qgate", "k_rope", "k_kv_append",
-    "k_attn_dec", "k_attn_pre", "k_silu_mul"
+    "k_attn_dec", "k_attn_pre", "k_silu_mul", "k_quant"
 };
 
 struct Op {
@@ -53,13 +53,14 @@ struct LayerDesc {
 struct ModelDesc {
     uint32_t layers, dim, ffn, heads, groups, head, rot, dstate;
     uint32_t scans, vheads, kernel_sz, grouped, key, value, conv, wide;
-    uint32_t kv, vocab;
+    uint32_t kv, vocab, had, pad;
     float rope_base, eps;
     uint64_t embed, output_norm;
     uint64_t signs_dim, signs_ffn, signs_val, signs_wide;
     uint64_t ids, logits;
     uint64_t x, normed, contrib, rotated, mixed, conv_out, z, o;
     uint64_t beta, alpha, gate, up, qfull, q, qgate, mix, ks, vs;
+    uint64_t xq, xs, unembed;
 };
 
 struct table { const uint8_t ** key; int32_t * size, * val; uint32_t slots; };
@@ -692,16 +693,24 @@ static void model_dims(struct llm * m, int32_t ctx) {
     md->conv = 2 * md->key + md->value;
     md->wide = md->heads * md->head;
     md->kv = md->groups * md->head;
+    md->had = (uint32_t)m->had;
     m->capacity = want < m->context ? want : m->context;
 }
 
 static bool model_supported(const struct llm * m) {
     const struct ModelDesc * md = &m->md;
     return md->layers && md->head == 256 && md->dstate == 128 &&
-           md->kernel_sz == 4 && m->had == 512 && m->interval &&
+           md->kernel_sz == 4 && m->had >= 512 && m->had <= 4096 &&
+           (m->had & (m->had - 1)) == 0 && m->interval &&
            m->capacity && md->vocab && m->tok_type && m->merge_tbl.key &&
            signs_for(m, md->dim) && signs_for(m, md->ffn) &&
            signs_for(m, md->value) && signs_for(m, md->wide);
+}
+
+static uint64_t widest_of(const struct ModelDesc * md) {
+    const uint32_t a = md->dim > md->ffn ? md->dim : md->ffn;
+    const uint32_t b = md->value > md->wide ? md->value : md->wide;
+    return a > b ? a : b;
 }
 
 static void carve_scratch(struct ModelDesc * md, uint64_t * at) {
@@ -729,6 +738,8 @@ static void carve_scratch(struct ModelDesc * md, uint64_t * at) {
     md->mix        = carve_rows(at, md->wide);
     md->ks         = carve_rows(at, md->kv);
     md->vs         = carve_rows(at, md->kv);
+    md->xq         = carve(at, (uint64_t)CHUNK * widest_of(md));
+    md->xs         = carve(at, (uint64_t)CHUNK * widest_of(md) / 128 * 4);
 }
 
 static void layer_shared(struct llm * m, uint32_t l) {
@@ -780,6 +791,10 @@ static uint64_t model_layout(struct llm * m) {
     struct ModelDesc * md = &m->md;
     uint64_t at = 0;
     md->embed = ptq_off(m, "token_embd.weight", 0, md->dim, md->vocab);
+    md->unembed = tensor_find(m, "output.weight", PTQ1_0, md->dim,
+                              md->vocab) != UINT64_MAX ?
+                  ptq_off(m, "output.weight", 0, md->dim, md->vocab) :
+                  md->embed;
     md->output_norm = f32_off(m, "output_norm.weight", 0, md->dim, 0);
     carve_scratch(md, &at);
     m->gdn_begin = at;

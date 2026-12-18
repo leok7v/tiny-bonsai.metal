@@ -30,6 +30,7 @@ enum KernelId : uint {
     K_ATTN_DEC,
     K_ATTN_PRE,
     K_SILU_MUL,
+    K_QUANT,
     K_COUNT
 };
 
@@ -108,6 +109,8 @@ struct ModelDesc {
     uint  wide;
     uint  kv;
     uint  vocab;
+    uint  had;
+    uint  pad;
     float rope_base;
     float eps;
     ulong embed;
@@ -136,6 +139,9 @@ struct ModelDesc {
     ulong mix;
     ulong ks;
     ulong vs;
+    ulong xq;
+    ulong xs;
+    ulong unembed;
 };
 
 struct Plan {
@@ -414,25 +420,16 @@ inline void i8_weights(device const uchar * row, threadgroup int8_t * sw,
     }
 }
 
-inline void i8_tokens(device const float * x, threadgroup int8_t * sx,
-                      threadgroup float * xsc, short t, short half_,
-                      bool live) {
-    device const float4 * x4 = (device const float4 *)(x + half_ * 64);
-    float4 v[16];
-    float4 most4 = 0.0f;
-    for (short i = 0; i < 16; i++) {
-        v[i] = live ? x4[i] : 0.0f;
-        most4 = max(most4, fabs(v[i]));
-    }
-    float most = max(max(most4.x, most4.y), max(most4.z, most4.w));
-    most = max(most, simd_shuffle_xor(most, 1));
-    const float inverse = most > 0.0f ? 127.0f / most : 0.0f;
+inline void i8_tokens(device const int8_t * q, device const float * s,
+                      threadgroup int8_t * sx, threadgroup float * xsc,
+                      short t, short half_, bool live) {
+    device const char4 * q4 = (device const char4 *)(q + half_ * 64);
     threadgroup char4 * out = (threadgroup char4 *)(sx + t * 128 + half_ * 64);
     for (short i = 0; i < 16; i++) {
-        out[i] = char4(rint(v[i] * inverse));
+        out[i] = q4[i];
     }
     if (half_ == 0) {
-        xsc[t] = most / 127.0f;
+        xsc[t] = live ? *s : 0.0f;
     }
 }
 
@@ -444,25 +441,30 @@ kernel void k_gemm(OP_ARGS,
     const int M = (int)op.p1;
     const int N = (int)run.rows;
     const int r0 = (int)tgpig.y * 64;
-    const int r1 = (int)tgpig.x * 64;
+    const int r1 = (int)tgpig.x * 128;
     threadgroup int8_t * sw = (threadgroup int8_t *)shmem;
     threadgroup int8_t * sx = sw + 64 * 128;
-    threadgroup float * wsc = (threadgroup float *)(sx + 64 * 128);
+    threadgroup float * wsc = (threadgroup float *)(sx + 128 * 128);
     threadgroup float * xsc = wsc + 64;
-    const short r = tiitg / 2;
+    const short r = (tiitg / 2) % 64;
+    const short tok = tiitg / 2;
     const short half_ = tiitg % 2;
+    const bool unpacks = tiitg < 128;
     const ulong rowBytes = (ulong)(K / 128) * 28;
     device const uchar * wrow = weights + op.woff +
                                 rowBytes * (ulong)min(r0 + r, M - 1);
-    device const float * xrow = (device const float *)(mem + op.a) +
-                                (ulong)min(r1 + r, N - 1) * K;
-    const bool live = r1 + r < N;
+    const int row = min(r1 + tok, N - 1);
+    device const int8_t * qrow = (device const int8_t *)(mem + op.c) +
+                                 (ulong)row * K;
+    device const float * srow = (device const float *)(mem + op.d) +
+                                (ulong)row * (K / 128);
+    const bool live = r1 + tok < N;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        64, 64, 128, false, true, false,
+        128, 64, 128, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
-    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> mm;
-    auto tA = tensor<threadgroup int8_t, extents<int32_t, 128, 64>,
-                     tensor_inline>(sx, extents<int32_t, 128, 64>());
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<8>> mm;
+    auto tA = tensor<threadgroup int8_t, extents<int32_t, 128, 128>,
+                     tensor_inline>(sx, extents<int32_t, 128, 128>());
     auto tB = tensor<threadgroup int8_t, extents<int32_t, 128, 64>,
                      tensor_inline>(sw, extents<int32_t, 128, 64>());
     auto cT = mm.get_destination_cooperative_tensor<decltype(tA),
@@ -478,8 +480,10 @@ kernel void k_gemm(OP_ARGS,
     }
     for (int kb = 0; kb < K / 128; kb++) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        i8_weights(wrow + (ulong)kb * 28, sw, wsc, r, half_);
-        i8_tokens(xrow + kb * 128, sx, xsc, r, half_, live);
+        if (unpacks) {
+            i8_weights(wrow + (ulong)kb * 28, sw, wsc, r, half_);
+        }
+        i8_tokens(qrow + kb * 128, srow + kb, sx, xsc, tok, half_, live);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mm.run(tA, tB, cT);
         for (ushort i = 0; i < 32; i++) {
@@ -657,45 +661,70 @@ inline void had_lanes(thread float (&reg)[NE], ushort lane) {
     }
 }
 
+inline void had_cross(thread float (&reg)[16], threadgroup float * x,
+                      uint chunk, ushort lane, uint group) {
+    if (group > 1) {
+        for (short i = 0; i < 16; i++) {
+            x[chunk * 512 + i * 32 + lane] = reg[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint base = chunk / group * group;
+        const uint c = chunk % group;
+        for (short i = 0; i < 16; i++) {
+            float s = 0.0f;
+            for (uint d = 0; d < group; d++) {
+                const float v = x[(base + d) * 512 + i * 32 + lane];
+                s += (popcount(c & d) & 1) != 0 ? -v : v;
+            }
+            reg[i] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 template <bool INV>
-inline void had512_impl(OP_ARGS, uint tgid, ushort sgitg, ushort tiisg) {
-    const uint g = tgid * 4 + sgitg;
-    if (g < op.p1) {
-        const uint K = op.p0;
-        const uint nb = K / 512;
-        const ulong at = (ulong)(g / nb) * K + (ulong)(g % nb) * 512;
-        device const float * src = (device const float *)(mem + op.a) + at;
-        device float * dst = (device float *)(mem + op.b) + at;
-        device const float * s = (device const float *)(mem + op.c)
-                               + (g % nb) * 512;
-        float reg[16];
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < 16; i++) {
-            const uint e = i * 32 + tiisg;
-            reg[i] = INV ? src[e] * op.f0 : src[e] * op.f0 * s[e];
-        }
-        had_lanes<16>(reg, tiisg);
-        had_regs<16>(reg);
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < 16; i++) {
-            const uint e = i * 32 + tiisg;
-            dst[e] = INV ? reg[i] * s[e] : reg[i];
-        }
+inline void had512_impl(OP_ARGS, threadgroup float * shmem, uint tgid,
+                        ushort sgitg, ushort tiisg) {
+    const uint g = tgid * 8 + sgitg;
+    const bool live = g < op.p1;
+    const uint K = op.p0;
+    const uint nb = K / 512;
+    const uint at_g = live ? g : 0;
+    const ulong at = (ulong)(at_g / nb) * K + (ulong)(at_g % nb) * 512;
+    device const float * src = (device const float *)(mem + op.a) + at;
+    device float * dst = (device float *)(mem + op.b) + at;
+    device const float * s = (device const float *)(mem + op.c)
+                           + (at_g % nb) * 512;
+    float reg[16];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 16; i++) {
+        const uint e = i * 32 + tiisg;
+        reg[i] = INV ? src[e] * op.f0 : src[e] * op.f0 * s[e];
+    }
+    had_lanes<16>(reg, tiisg);
+    had_regs<16>(reg);
+    had_cross(reg, shmem, sgitg, tiisg, op.p2);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 16 && live; i++) {
+        const uint e = i * 32 + tiisg;
+        dst[e] = INV ? reg[i] * s[e] : reg[i];
     }
 }
 
 kernel void k_had512(OP_ARGS,
+                     threadgroup float * shmem [[threadgroup(0)]],
                      uint tgid [[threadgroup_position_in_grid]],
                      ushort sgitg [[simdgroup_index_in_threadgroup]],
                      ushort tiisg [[thread_index_in_simdgroup]]) {
-    had512_impl<false>(weights, mem, op, run, tgid, sgitg, tiisg);
+    had512_impl<false>(weights, mem, op, run, shmem, tgid, sgitg, tiisg);
 }
 
 kernel void k_had512_inv(OP_ARGS,
+                         threadgroup float * shmem [[threadgroup(0)]],
                          uint tgid [[threadgroup_position_in_grid]],
                          ushort sgitg [[simdgroup_index_in_threadgroup]],
                          ushort tiisg [[thread_index_in_simdgroup]]) {
-    had512_impl<true>(weights, mem, op, run, tgid, sgitg, tiisg);
+    had512_impl<true>(weights, mem, op, run, shmem, tgid, sgitg, tiisg);
 }
 
 kernel void k_had_group(OP_ARGS, uint gid [[thread_position_in_grid]]) {
@@ -751,6 +780,7 @@ inline void norm_had_impl(OP_ARGS, threadgroup float * shmem,
     }
     had_lanes<16>(reg, (ushort)tii);
     had_regs<16>(reg);
+    had_cross(reg, shmem + 32, sgi, (ushort)tii, op.p1);
     #pragma clang loop unroll(full)
     for (int i = 0; i < 16; i++) {
         hr[base + i * 32 + tii] = reg[i];
@@ -1252,6 +1282,25 @@ kernel void k_attn_pre(OP_ARGS,
     }
 }
 
+kernel void k_quant(OP_ARGS, uint gid [[thread_position_in_grid]]) {
+    const uint blocks = op.p0 / 128;
+    if (op.p1 != 0 && gid < run.rows * blocks) {
+        device const float4 * x4 = (device const float4 *)
+            ((device const float *)(mem + op.a) + (ulong)gid * 128);
+        device char4 * q4 = (device char4 *)(mem + op.b + (ulong)gid * 128);
+        float4 most4 = 0.0f;
+        for (short i = 0; i < 32; i++) {
+            most4 = max(most4, fabs(x4[i]));
+        }
+        const float most = max(max(most4.x, most4.y), max(most4.z, most4.w));
+        const float inverse = most > 0.0f ? 127.0f / most : 0.0f;
+        for (short i = 0; i < 32; i++) {
+            q4[i] = char4(rint(x4[i] * inverse));
+        }
+        ((device float *)(mem + op.c))[gid] = most / 127.0f;
+    }
+}
+
 kernel void k_silu_mul(OP_ARGS, uint gid [[thread_position_in_grid]]) {
     if (gid < op.p0) {
         device float * a = (device float *)(mem + op.a);
@@ -1260,11 +1309,17 @@ kernel void k_silu_mul(OP_ARGS, uint gid [[thread_position_in_grid]]) {
     }
 }
 
-constant uint GEMM_SHMEM = TENSOR ? 16896 : 16384;
+constant uint GEMM_SHMEM = TENSOR ? 25344 : 16384;
+constant uint GEMM_TOK = TENSOR ? 128 : 64;
+constant uint GEMM_THREADS = TENSOR ? 256 : 128;
 
 struct Emitter {
     device Op * ops;
     uint idx;
+    ulong xq;
+    ulong xs;
+    ulong logits;
+    uint had;
 
     void push(uint kid, Op o, uint gx, uint gy, uint tx, uint shmem,
               bool barrier) {
@@ -1279,11 +1334,17 @@ struct Emitter {
 
     void matmul(ulong woff, ulong x, ulong out, uint K, uint M, uint rows,
                 bool barrier) {
-        Op o = { woff, x, out, 0, 0, 0, K, M, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        Op o = { woff, x, out, xq, xs, 0, K, M, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        if (TENSOR && barrier && out != logits) {
+            const uint n = rows * (K / 128);
+            Op q = { 0, x, xq, xs, 0, 0, K, rows > 1 ? 1u : 0u };
+            push(K_QUANT, q, (n + 255) / 256, 1, 256, 0, rows > 1);
+        }
         if (rows == 1) {
             push(K_GEMV, o, (M + 3) / 4, 1, 32, 0, barrier);
         } else {
-            push(K_GEMM, o, (rows + 63) / 64, (M + 63) / 64, 128, GEMM_SHMEM,
+            push(K_GEMM, o, (rows + GEMM_TOK - 1) / GEMM_TOK, (M + 63) / 64,
+                 GEMM_THREADS, GEMM_SHMEM,
                  barrier);
         }
     }
@@ -1291,9 +1352,11 @@ struct Emitter {
     void had512(ulong src, ulong dst, ulong signs, uint K, uint rows,
                 bool inv, bool barrier) {
         const uint blocks = rows * (K / 512);
-        Op o = { 0, src, dst, signs, 0, 0, K, blocks, 0, 0,
-                 rsqrt(512.0f), 0, 0, 0, 0, 0, 0, 0 };
-        push(inv ? K_HAD512_INV : K_HAD512, o, (blocks + 3) / 4, 1, 128, 0,
+        const uint group = had / 512;
+        Op o = { 0, src, dst, signs, 0, 0, K, blocks, group, 0,
+                 rsqrt((float)had), 0, 0, 0, 0, 0, 0, 0 };
+        push(inv ? K_HAD512_INV : K_HAD512, o, (blocks + 7) / 8, 1, 256,
+             group > 1 ? 16384 : 16,
              barrier);
     }
 };
@@ -1309,8 +1372,9 @@ kernel void encode_pass(device const Plan      & plan    [[buffer(0)]],
                         constant     uint      & rowsArg [[buffer(8)]]) {
     const uint rows = rowsArg > 0 ? rowsArg : run->rows;
     const uint normTg = (md.dim / 512) * 32;
-    const float hadScale = rsqrt(512.0f);
-    Emitter em = { ops, 0 };
+    const float hadScale = rsqrt((float)md.had);
+    const uint normShmem = 128 + (md.had > 512 ? md.dim * 4 : 0);
+    Emitter em = { ops, 0, md.xq, md.xs, md.logits, md.had };
 
     {
         const uint rowBytes = (md.dim / 128) * 28;
@@ -1323,9 +1387,9 @@ kernel void encode_pass(device const Plan      & plan    [[buffer(0)]],
         device const LayerDesc & y = layers[l];
         {
             Op o = { y.attn_norm, md.x, md.contrib, md.normed, md.rotated,
-                     md.signs_dim, md.dim, 0, 0, 0, md.eps, hadScale };
+                     md.signs_dim, md.dim, md.had / 512, 0, 0, md.eps, hadScale };
             em.push(l == 0 ? K_NORM_HAD : K_ADD_NORM_HAD, o,
-                    rows, 1, normTg, 128, true);
+                    rows, 1, normTg, normShmem, true);
         }
         if (y.recurrent != 0) {
             em.matmul(y.qkv, md.rotated, md.mixed, md.dim, md.conv, rows,
@@ -1436,8 +1500,8 @@ kernel void encode_pass(device const Plan      & plan    [[buffer(0)]],
         }
         {
             Op o = { y.post_norm, md.x, md.contrib, md.normed, md.rotated,
-                     md.signs_dim, md.dim, 0, 0, 0, md.eps, hadScale };
-            em.push(K_ADD_NORM_HAD, o, rows, 1, normTg, 128, true);
+                     md.signs_dim, md.dim, md.had / 512, 0, 0, md.eps, hadScale };
+            em.push(K_ADD_NORM_HAD, o, rows, 1, normTg, normShmem, true);
         }
         em.matmul(y.gate, md.rotated, md.gate, md.dim, md.ffn, rows, true);
         em.matmul(y.up, md.rotated, md.up, md.dim, md.ffn, rows, false);
@@ -1453,10 +1517,10 @@ kernel void encode_pass(device const Plan      & plan    [[buffer(0)]],
     {
         const ulong last = (ulong)(rows - 1) * md.dim * 4;
         Op o = { md.output_norm, md.x + last, md.contrib + last, md.normed,
-                 md.rotated, md.signs_dim, md.dim, 0, 0, 0, md.eps, hadScale };
-        em.push(K_ADD_NORM_HAD, o, 1, 1, normTg, 128, true);
+                 md.rotated, md.signs_dim, md.dim, md.had / 512, 0, 0, md.eps, hadScale };
+        em.push(K_ADD_NORM_HAD, o, 1, 1, normTg, normShmem, true);
     }
-    em.matmul(md.embed, md.rotated, md.logits, md.dim, md.vocab, 1, true);
+    em.matmul(md.unembed, md.rotated, md.logits, md.dim, md.vocab, 1, true);
 
     for (uint i = 0; i < em.idx; i++) {
         device const Op & o = ops[i];

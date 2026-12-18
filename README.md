@@ -1,6 +1,6 @@
 # tiny-bonsai.metal
 
-Ternary Bonsai 2 (2B and 4B, `PTQ1_0`) running entirely on Metal. A single
+Ternary Bonsai 2 (2B, 4B and 9B, `PTQ1_0`) running entirely on Metal. A single
 Metal kernel (`encode_pass`) builds an `MTLIndirectCommandBuffer` for all
 layers, so the host executes prefill in one call and decode in one call.
 No dependencies beyond Metal, Foundation, and SwiftUI.
@@ -32,7 +32,7 @@ make test                     # tests.c: sampler, parser, chat, thought, state c
 make mac                      # builds and launches bonsai-app (SwiftUI)
 ```
 
-Works with both `.gguf` and `.ggxf` files for Bonsai 2 2B and 4B (`PTQ1_0`).
+Works with both `.gguf` and `.ggxf` files for Bonsai 2 2B, 4B and 9B (`PTQ1_0`).
 
 `struct llm_reply` takes `top_k`, `presence_penalty`, `frequency_penalty`
 and `repetition_penalty`. With `think` set the model thinks first, and the
@@ -73,7 +73,7 @@ prompt of 512 tokens, tg128 writes 128 tokens.
 
 | Device | pp512 | tg128 | Footprint |
 |---|--:|--:|--:|
-| MacBook Pro, M5 Max | 7,533 | 320 | 290 MiB |
+| MacBook Pro, M5 Max | 9,497 | 319 | 291 MiB |
 | iPhone 16e, A18 | 351 | 44.9 | 194 MiB |
 | iPad mini 6, A15 | 300 | 40.1 | 176 MiB |
 | iPhone 12 mini, A14 | 166 | 31.6 | 175 MiB |
