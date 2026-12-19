@@ -68,18 +68,21 @@ make bench                    # run on-device --bench over devicectl
 
 ## Speed and memory
 
-Bonsai 2 2B at depth 0, context 8192, in tokens a second: pp512 reads a
-prompt of 512 tokens, tg128 writes 128 tokens.
+At depth 0, context 8192, in tokens a second: pp512 reads a prompt of 512
+tokens, tg128 writes 128 tokens. A row is the 2B unless it names the 4B.
 
 | Device | pp512 | tg128 | Footprint |
 |---|--:|--:|--:|
 | MacBook Pro, M5 Max | 9,497 | 319 | 291 MiB |
 | iPhone 16e, A18 | 351 | 44.9 | 194 MiB |
+| iPad mini 7, A17 Pro | 400 | 50.7 | 199 MiB |
+| iPad mini 7, A17 Pro, 4B | 134 | 21.1 | 404 MiB |
 | iPad mini 6, A15 | 300 | 40.1 | 176 MiB |
 | iPhone 12 mini, A14 | 166 | 31.6 | 175 MiB |
 
 Each cell is the median of 10 rounds: 2 runs of 5 after a warm-up round,
-with the device idle before each run.
+with the device idle before each run. The 2B on the iPad mini 7 is 1 run
+of 5. The 4B there slows under load, from 153 to 99 over a run.
 
 On an Apple10 GPU (M5) with macOS 26 or iOS 26, prefill multiplies int8
 by int8 on the Neural Accelerators through Metal 4 tensor ops, from
