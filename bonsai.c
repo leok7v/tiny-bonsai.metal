@@ -103,6 +103,7 @@ struct llm {
     void * gpu;
     struct pick * picks;
     struct bytes fed;
+    bool replying;
     float * logits;
 };
 
@@ -1234,11 +1235,12 @@ static bool chat_feed(struct llm * m, const struct bytes * prompt) {
     const bool extends = m->fed.len < prompt->len &&
         (m->fed.len == 0 ||
          memcmp(m->fed.data, prompt->data, m->fed.len) == 0);
-    if (!extends) { llm_reset(m); }
-    const char * rest = prompt->data + m->fed.len;
+    const char * rest = prompt->data + (extends ? m->fed.len : 0);
+    const int32_t room = m->capacity - (extends ? m->position : 0);
     const int32_t n = llm_encode(m, rest, m->ids, m->capacity);
-    const bool fed = n <= m->capacity - m->position &&
-                     llm_feed(m, m->ids, n, m->logits);
+    const bool fits = n <= room;
+    if (fits && !extends) { llm_reset(m); }
+    const bool fed = fits && llm_feed(m, m->ids, n, m->logits);
     if (fed) { b_add(&m->fed, rest); }
     return fed;
 }
@@ -1358,10 +1360,14 @@ int32_t llm_chat(struct llm * m, const char * const * roles,
                  const struct llm_reply * r) {
     struct bytes prompt = { 0 }, text = { 0 };
     int32_t made = -1;
-    chat_prompt(&prompt, roles, contents, count, r->think);
-    if (chat_feed(m, &prompt)) {
-        made = chat_reply(m, r, &text);
-        chat_end_turn(m, &text);
+    if (!m->replying) {
+        chat_prompt(&prompt, roles, contents, count, r->think);
+        m->replying = chat_feed(m, &prompt);
+        if (m->replying) {
+            made = chat_reply(m, r, &text);
+            chat_end_turn(m, &text);
+        }
+        m->replying = false;
     }
     free(prompt.data);
     free(text.data);

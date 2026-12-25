@@ -383,6 +383,72 @@ static bool sink_refusal_stops_and_closes_the_turn(struct model * t) {
     return made >= 1 && made <= 2 && c.calls == 1 && closed;
 }
 
+static bool same_bytes(const struct bytes * a, const struct bytes * b) {
+    return a->len == b->len && a->len > 0 &&
+           memcmp(a->data, b->data, a->len) == 0;
+}
+
+static bool refused_chat_keeps_the_old_chat(struct model * t) {
+    struct llm * m = llm_open(t->path, SMALLEST);
+    struct collect c = { 0 };
+    struct bytes before = { 0 };
+    const struct llm_reply r = greedy_reply(&c, 4);
+    const char * roles[] = { "user" };
+    const char * small[] = { "2+2=" };
+    const char * large[] = { story };
+    const bool chatted = m != NULL && llm_chat(m, roles, small, 1, &r) > 0;
+    const int32_t position = chatted ? llm_position(m) : 0;
+    if (chatted) {
+        b_push(&before, m->fed.data, m->fed.len);
+    }
+    const bool kept = chatted && llm_chat(m, roles, large, 1, &r) == -1 &&
+                      llm_position(m) == position &&
+                      same_bytes(&m->fed, &before);
+    free(before.data);
+    free(c.text.data);
+    llm_close(m);
+    return kept;
+}
+
+struct nested {
+    struct llm * m;
+    struct collect outer;
+    struct collect inner;
+    int32_t made;
+};
+
+static bool nested_sink(void * context, const char * text, int32_t length) {
+    struct nested * n = context;
+    const struct llm_reply r = greedy_reply(&n->inner, 4);
+    const char * roles[] = { "user" };
+    const char * contents[] = { "2+2=" };
+    if (n->outer.calls == 0) {
+        n->made = llm_chat(n->m, roles, contents, 1, &r);
+    }
+    return collect_sink(&n->outer, text, length);
+}
+
+static bool chat_inside_a_reply_is_refused(struct model * t) {
+    struct nested n = { .m = t->m };
+    struct llm_reply r = greedy_reply(NULL, 8);
+    struct bytes want = { 0 };
+    const char * roles[] = { "user" };
+    const char * contents[] = { "What is the capital of France?" };
+    r.sink = nested_sink;
+    r.context = &n;
+    llm_reset(t->m);
+    const int32_t made = llm_chat(t->m, roles, contents, 1, &r);
+    chat_prompt(&want, roles, contents, 1, false);
+    b_push(&want, n.outer.text.data, n.outer.text.len);
+    b_add(&want, "<|im_end|>\n");
+    const bool kept = made > 0 && n.made == -1 && n.inner.calls == 0 &&
+                      same_bytes(&t->m->fed, &want);
+    free(want.data);
+    free(n.outer.text.data);
+    free(n.inner.text.data);
+    return kept;
+}
+
 static bool think_budget_closes_and_answers(struct model * t) {
     struct collect c = { 0 };
     struct llm_reply r = greedy_reply(&c, 160);
@@ -498,6 +564,8 @@ static const struct check checks[] = {
       chat_reuses_the_prefix_of_a_follow_up },
     { "sink refusal stops and closes the turn",
       sink_refusal_stops_and_closes_the_turn },
+    { "refused chat keeps the old chat", refused_chat_keeps_the_old_chat },
+    { "chat inside a reply is refused", chat_inside_a_reply_is_refused },
     { "think budget closes and answers", think_budget_closes_and_answers },
     { "state load resumes the same text", state_load_resumes_the_same_text },
     { "state load refuses and keeps the model",
