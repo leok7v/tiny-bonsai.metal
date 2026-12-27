@@ -34,12 +34,16 @@ bonsai-app: bonsai.swift bonsai.c bonsai.h bonsai.metallib bonsai4.metallib
 	swiftc -O -swift-version 5 -parse-as-library -import-objc-header \
 	    bonsai.h bonsai.swift tmp/bonsai.o -o $@ $(LIBS)
 
-tests: tests.c bonsai.c bonsai.h bonsai.metallib bonsai4.metallib
+tests: tests.c words.h bonsai.c bonsai.h bonsai.metallib bonsai4.metallib
 	$(CC) $(CFLAGS) -o $@ tests.c $(LIBS)
 
 test: tests $(MODEL)
 	mkdir -p tmp
 	./tests $(MODEL)
+
+test-full: tests $(MODEL)
+	mkdir -p tmp
+	./tests $(MODEL) --full
 
 check: bonsai $(MODEL)
 	./bonsai $(MODEL) --prompt "2+2=" | grep -q '4'
@@ -73,4 +77,4 @@ bench: install
 clean:
 	rm -rf bonsai bonsai-app tests bonsai.metallib bonsai4.metallib Bonsai.xcodeproj tmp
 
-.PHONY: all test check ladder mac xcode install ios bench clean
+.PHONY: all test test-full check ladder mac xcode install ios bench clean

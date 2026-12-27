@@ -1,6 +1,9 @@
 #define main bonsai_main
 #include "bonsai.c"
 #undef main
+#include "words.h"
+#include <ctype.h>
+#include <strings.h>
 
 enum { SAMPLES = 6, DRAWS = 600, SMALLEST = 64, CHUNKED = 136,
        GREEDY = 12 };
@@ -537,11 +540,227 @@ static bool state_load_refuses_and_keeps_the_model(struct model * t) {
            llm_position(t->m) == count;
 }
 
+static bool mark_pick_takes_the_first_mark_that_frees_enough(
+    struct llm * m) {
+    const int32_t marks[4] = { 10, 30, 60, 90 };
+    (void)m;
+    return mark_pick(marks, 4, 120, 100) == 1 &&
+           mark_pick(marks, 4, 120, 70) == 2 &&
+           mark_pick(marks, 4, 120, 10) == 3 &&
+           mark_pick(marks, 1, 120, 10) == 0 &&
+           mark_pick(marks, 4, 50, 100) == 0;
+}
+
+static const _Float16 * kv_row(struct llm * m, bool keys, int32_t row) {
+    uint32_t l = 0;
+    while (l < m->md.layers && m->ldesc[l].recurrent) { l++; }
+    const uint8_t * mem = (const uint8_t *)((__bridge Gpu *)m->gpu)
+                          .mem.contents;
+    return (const _Float16 *)(mem + (keys ? m->ldesc[l].keys_s :
+                                            m->ldesc[l].vals_s) +
+                              (uint64_t)row * m->md.kv * 2);
+}
+
+static bool key_laid(struct llm * m, const int32_t * ids, int32_t tail,
+                     bool cut, bool gapless, _Float16 * key) {
+    llm_reset(m);
+    const bool laid = llm_feed(m, ids, 40, NULL);
+    if (laid && cut) {
+        rows_cut(m, 8, 24);
+        m->gap = gapless ? 0 : m->gap;
+    }
+    const bool fed = laid && llm_feed(m, ids + 40, tail, NULL);
+    if (fed) {
+        memcpy(key, kv_row(m, true, m->position - 1), m->md.kv * 2);
+    }
+    return fed;
+}
+
+static bool position_kept(struct model * t, int32_t tail) {
+    const size_t row = (size_t)t->m->md.kv * 2;
+    _Float16 * plain = malloc(row);
+    _Float16 * shifted = malloc(row);
+    _Float16 * gapless = malloc(row);
+    const bool ready = plain && shifted && gapless &&
+                       encoded(t, story) > 40 + tail;
+    const bool laid = ready &&
+                      key_laid(t->m, t->ids, tail, false, false, plain) &&
+                      key_laid(t->m, t->ids, tail, true, false, shifted) &&
+                      t->m->gap == 16 &&
+                      key_laid(t->m, t->ids, tail, true, true, gapless);
+    const bool same = laid && memcmp(plain, shifted, row) == 0 &&
+                      memcmp(plain, gapless, row) != 0;
+    free(plain);
+    free(shifted);
+    free(gapless);
+    llm_reset(t->m);
+    return same;
+}
+
+static bool cut_keeps_the_position_of_a_new_row(struct model * t) {
+    return position_kept(t, 1) && position_kept(t, 2);
+}
+
+static bool cut_moves_the_kept_rows_and_marks(struct model * t) {
+    const size_t row = (size_t)t->m->md.kv * 2;
+    _Float16 * kept = malloc(16 * row);
+    const bool laid = kept && encoded(t, story) > 40 &&
+                      logits_of(t->m, t->ids, 40, 40, t->logits);
+    if (laid) {
+        memcpy(kept, kv_row(t->m, false, 24), 16 * row);
+        t->m->marked = 3;
+        t->m->marks[0] = 8;
+        t->m->marks[1] = 24;
+        t->m->marks[2] = 32;
+        rows_cut(t->m, 8, 24);
+        marks_drop(t->m, 1, 16);
+    }
+    const bool moved = laid && t->m->position == 24 && t->m->gap == 16 &&
+                       memcmp(kept, kv_row(t->m, false, 8), 16 * row) == 0 &&
+                       t->m->marked == 2 && t->m->marks[0] == 8 &&
+                       t->m->marks[1] == 16;
+    free(kept);
+    llm_reset(t->m);
+    return moved;
+}
+
+static bool room_kept(struct llm * m, int32_t marked, int32_t need) {
+    const int32_t position = m->position;
+    m->marked = marked;
+    m->marks[0] = 8;
+    m->marks[1] = 24;
+    room_make(m, need);
+    return m->position == position && m->gap == 0;
+}
+
+static bool nothing_is_cut_without_an_old_exchange(struct model * t) {
+    struct llm * m = llm_open(t->path, SMALLEST);
+    const int32_t count = m ? encoded(t, story) : 0;
+    const bool laid = count > 40 && llm_feed(m, t->ids, 40, NULL);
+    const bool kept = laid && room_kept(m, 0, 40) && room_kept(m, 1, 40) &&
+                      room_kept(m, 2, 8);
+    llm_close(m);
+    return kept;
+}
+
+static bool feed_refuses_a_position_past_the_context(struct model * t) {
+    struct llm * m = llm_open(t->path, SMALLEST);
+    const int32_t count = m ? encoded(t, story) : 0;
+    const bool laid = count > 8 && llm_feed(m, t->ids, 8, NULL);
+    if (laid) {
+        m->gap = m->context - 9;
+    }
+    const bool refused = laid && llm_feed(m, t->ids, 1, NULL) &&
+                         !llm_feed(m, t->ids, 1, NULL) &&
+                         llm_position(m) == 9;
+    llm_close(m);
+    return refused;
+}
+
+static bool chat_outgrows_the_context(struct model * t) {
+    enum { TURNS = 12, SMALL_CONTEXT = 256 };
+    static const char * const questions[TURNS] = {
+        "What is the capital of France?", "What is the capital of Germany?",
+        "What is the capital of Italy?", "What is the capital of Spain?",
+        "What is the capital of Japan?", "What is the capital of Egypt?",
+        "What is the capital of Canada?", "What is the capital of Peru?",
+        "What is the capital of Kenya?", "What is the capital of Norway?",
+        "What is the capital of Chile?", "What is the capital of Greece?"
+    };
+    struct llm * m = llm_open(t->path, SMALL_CONTEXT);
+    const char * roles[2 * TURNS + 1] = { "system" };
+    const char * contents[2 * TURNS + 1] = { "Answer in one short sentence." };
+    struct collect said[TURNS];
+    memset(said, 0, sizeof said);
+    int32_t count = 1;
+    int32_t made = 0;
+    for (int32_t i = 0; m && i < TURNS; i++) {
+        const struct llm_reply r = greedy_reply(&said[i], 24);
+        roles[count] = "user";
+        contents[count] = questions[i];
+        made += llm_chat(m, roles, contents, count + 1, &r) > 0 ? 1 : 0;
+        roles[count + 1] = "assistant";
+        contents[count + 1] = said[i].text.data ? said[i].text.data : "";
+        count += 2;
+    }
+    const bool grew = made == TURNS && m->gap > 0 &&
+                      m->position <= SMALL_CONTEXT &&
+                      said[TURNS - 1].text.data &&
+                      strstr(said[TURNS - 1].text.data, "Athens") != NULL;
+    const bool saved = grew &&
+                       llm_state_save(m, "tmp/tests-shift.bin", "shift");
+    struct llm * fresh = saved ? llm_open(t->path, SMALL_CONTEXT) : NULL;
+    const bool loaded = fresh &&
+                        llm_state_load(fresh, "tmp/tests-shift.bin",
+                                       "shift") &&
+                        fresh->gap == m->gap &&
+                        fresh->position == m->position &&
+                        fresh->marked == 0;
+    for (int32_t i = 0; i < TURNS; i++) {
+        free(said[i].text.data);
+    }
+    llm_close(fresh);
+    llm_close(m);
+    return loaded;
+}
+
+struct placed {
+    struct collect said;
+    struct llm * m;
+    int32_t first;
+};
+
+static bool placed_sink(void * context, const char * text, int32_t length) {
+    struct placed * p = context;
+    p->first = p->said.calls == 0 ? llm_position(p->m) : p->first;
+    return collect_sink(&p->said, text, length);
+}
+
+static bool reply_runs_past_the_context(struct model * t) {
+    enum { SMALL_CONTEXT = 128, LONG = 120 };
+    struct llm * m = llm_open(t->path, SMALL_CONTEXT);
+    struct collect first = { 0 };
+    struct placed second = { .m = m };
+    const struct llm_reply short_reply = greedy_reply(&first, 8);
+    struct llm_reply long_reply = greedy_reply(NULL, LONG);
+    const char * roles[] = { "user", "assistant", "user" };
+    const char * contents[] = { "Say hello.", "",
+                                ("Write a long story about a lighthouse "
+                                 "keeper.") };
+    long_reply.sink = placed_sink;
+    long_reply.context = &second;
+    const bool said = m && llm_chat(m, roles, contents, 1, &short_reply) > 0;
+    contents[1] = first.text.data ? first.text.data : "";
+    const int32_t made = said ? llm_chat(m, roles, contents, 3, &long_reply) :
+                         0;
+    const bool ran = made + second.first > SMALL_CONTEXT + 1 &&
+                     m->position <= SMALL_CONTEXT;
+    free(first.text.data);
+    free(second.said.text.data);
+    llm_close(m);
+    return ran;
+}
+
+static bool older_state_is_refused(struct model * t) {
+    const char * path = "tmp/tests-state.bin";
+    const bool saved = state_save(t, path);
+    FILE * file = saved ? fopen(path, "r+b") : NULL;
+    const bool written = file && fwrite("bonsai1", 1, 8, file) == 8;
+    if (file) {
+        fclose(file);
+    }
+    const int32_t position = llm_position(t->m);
+    return written && !llm_state_load(t->m, path, "rules") &&
+           llm_position(t->m) == position;
+}
+
 static const struct unit units[] = {
     { "sample greedy takes argmax", sample_greedy_takes_argmax },
     { "sample top k keeps k tokens", sample_top_k_keeps_k_tokens },
     { "sample top p cuts the tail", sample_top_p_cuts_the_tail },
     { "penalties follow their formulas", penalties_follow_their_formulas },
+    { "mark pick takes the first mark that frees enough",
+      mark_pick_takes_the_first_mark_that_frees_enough },
     { "utf8 whole holds back cut characters",
       utf8_whole_holds_back_cut_characters },
     { "bytes grow and stay terminated", bytes_grow_and_stay_terminated },
@@ -569,7 +788,18 @@ static const struct check checks[] = {
     { "think budget closes and answers", think_budget_closes_and_answers },
     { "state load resumes the same text", state_load_resumes_the_same_text },
     { "state load refuses and keeps the model",
-      state_load_refuses_and_keeps_the_model }
+      state_load_refuses_and_keeps_the_model },
+    { "cut keeps the position of a new row",
+      cut_keeps_the_position_of_a_new_row },
+    { "cut moves the kept rows and marks",
+      cut_moves_the_kept_rows_and_marks },
+    { "nothing is cut without an old exchange",
+      nothing_is_cut_without_an_old_exchange },
+    { "feed refuses a position past the context",
+      feed_refuses_a_position_past_the_context },
+    { "chat outgrows the context", chat_outgrows_the_context },
+    { "reply runs past the context", reply_runs_past_the_context },
+    { "older state is refused", older_state_is_refused }
 };
 
 static int32_t report(const char * name, bool passed, double started) {
@@ -620,10 +850,362 @@ static int32_t model_run(const char * path, bool tensor) {
     return failed;
 }
 
+enum { TALK_TEXT = 4096, TALK_TURNS = 100, TALK_LIMIT = 200,
+       TALK_SPARE = 16, TALK_CONTEXT = 32768 };
+
+#define THUMB "\xF0\x9F\x91\x8D"
+#define ARRAY(a) ((int32_t)(sizeof (a) / sizeof (a)[0]))
+
+struct list {
+    const char ** item;
+    int32_t count;
+};
+
+struct talk {
+    struct llm * m;
+    int32_t * ids;
+    float * logits;
+    char (* text)[TALK_TEXT];
+    int32_t * tokens;
+    int32_t window;
+    int32_t base;
+    int32_t first;
+    int32_t count;
+    int32_t shifts;
+};
+
+struct fact {
+    int32_t name;
+    int32_t thing;
+    int32_t told;
+    int32_t last;
+};
+
+static uint64_t talk_random(uint64_t * state) {
+    *state += 0x9E3779B97F4A7C15ull;
+    uint64_t z = *state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+static int32_t below(uint64_t * state, int32_t n) {
+    return (int32_t)(talk_random(state) % (uint64_t)(n > 0 ? n : 1));
+}
+
+static bool one_token(struct talk * t, const char * word) {
+    char form[TALK_SPARE * 8];
+    int32_t ones = 0;
+    for (int32_t i = 0; i < 4; i++) {
+        snprintf(form, sizeof form, "%s%s", i < 2 ? "" : " ", word);
+        char * head = form + (i < 2 ? 0 : 1);
+        *head = (char)(i % 2 == 0 ? *head : toupper((unsigned char)*head));
+        ones += llm_encode(t->m, form, t->ids, TALK_SPARE) == 1 ? 1 : 0;
+    }
+    return ones == 4;
+}
+
+static bool listed(const char * const * all, int32_t count,
+                   const char * word) {
+    int32_t i = 0;
+    while (i < count && strcasecmp(all[i], word) != 0) {
+        i++;
+    }
+    return i < count;
+}
+
+static struct list words_kept(struct talk * t, const char * const * all,
+                              int32_t count, bool things) {
+    struct list kept = { .item = calloc((size_t)count, sizeof(char *)) };
+    for (int32_t i = 0; kept.item != NULL && i < count; i++) {
+        if (one_token(t, all[i]) &&
+            (things || !listed(words_things, ARRAY(words_things), all[i]))) {
+            kept.item[kept.count] = all[i];
+            kept.count++;
+        }
+    }
+    return kept;
+}
+
+static int32_t talk_fed(struct talk * t, const char * text) {
+    const int32_t n = llm_encode(t->m, text, t->ids, llm_capacity(t->m));
+    return n <= llm_capacity(t->m) && llm_feed(t->m, t->ids, n, t->logits) ?
+           n : 0;
+}
+
+static int32_t talk_used(const struct talk * t) {
+    int32_t sum = t->base;
+    for (int32_t i = t->first; i < t->count; i++) {
+        sum += t->tokens[i];
+    }
+    return sum;
+}
+
+static bool oldest_dropped(struct talk * t, int32_t need) {
+    const int32_t room = need + t->window / 4;
+    const int32_t goal = t->window - t->window / 4;
+    const int32_t before = t->first;
+    const bool full = talk_used(t) + room > t->window;
+    while (full && t->first < t->count && talk_used(t) + room > goal) {
+        t->first++;
+    }
+    t->shifts += t->first > before ? 1 : 0;
+    return t->first > before;
+}
+
+static void talk_room(struct talk * t, const char * head, int32_t need) {
+    if (oldest_dropped(t, need)) {
+        llm_reset(t->m);
+        talk_fed(t, head);
+        for (int32_t i = t->first; i < t->count; i++) {
+            talk_fed(t, t->text[i]);
+        }
+    }
+}
+
+static void talk_lay(struct talk * t, const char * head, const char * text) {
+    snprintf(t->text[t->count], TALK_TEXT, "%s", text);
+    t->tokens[t->count] = llm_encode(t->m, text, t->ids, llm_capacity(t->m));
+    talk_room(t, head, t->tokens[t->count]);
+    t->count++;
+    talk_fed(t, text);
+}
+
+static int32_t fact_asked(uint64_t * random, const struct fact * facts,
+                          int32_t known, int32_t turn) {
+    const int32_t want = below(random, turn);
+    const int32_t start = below(random, known);
+    int32_t best = start;
+    for (int32_t i = 1; i < known; i++) {
+        const int32_t k = (start + i) % known;
+        best = abs(turn - facts[k].last - want) <
+               abs(turn - facts[best].last - want) ? k : best;
+    }
+    return best;
+}
+
+static void fact_say(char * text, const struct list * names,
+                     const struct list * things, const struct fact * f,
+                     uint64_t * random) {
+    const char * thing = things->item[f->thing];
+    int32_t at = snprintf(text, TALK_TEXT, "<|im_start|>user\n%s has %s %s.",
+                          names->item[f->name],
+                          strchr("aeiou", thing[0]) != NULL ? "an" : "a",
+                          thing);
+    for (int32_t i = 0; i < 8; i++) {
+        at += snprintf(text + at, (size_t)(TALK_TEXT - at), " %s",
+                       words_filler[below(random, ARRAY(words_filler))]);
+    }
+    snprintf(text + at, (size_t)(TALK_TEXT - at), " Reply " THUMB
+             ".<|im_end|>\n<|im_start|>assistant\n" THUMB "<|im_end|>\n");
+}
+
+static int32_t option_of(struct talk * t, const char * thing) {
+    char form[TALK_SPARE * 8];
+    int32_t id = 0;
+    snprintf(form, sizeof form, " %s", thing);
+    llm_encode(t->m, form, &id, 1);
+    return id;
+}
+
+static int32_t best_thing(struct talk * t, const struct list * things) {
+    int32_t best = 0;
+    for (int32_t i = 1; i < things->count; i++) {
+        best = t->logits[option_of(t, things->item[i])] >
+               t->logits[option_of(t, things->item[best])] ? i : best;
+    }
+    return best;
+}
+
+static bool fact_ask(struct talk * t, const char * head,
+                     const struct list * names, const struct list * things,
+                     const struct fact * f, int32_t turn) {
+    const char * name = names->item[f->name];
+    const char * thing = things->item[f->thing];
+    char question[TALK_TEXT / 2];
+    char answer[TALK_SPARE * 8];
+    snprintf(question, sizeof question, "<|im_start|>user\nWhat does %s "
+             "have? One word.<|im_end|>\n<|im_start|>assistant\n%s%s's "
+             "thing is the", name, "<think>\n\n</think>\n\n", name);
+    snprintf(answer, sizeof answer, " %s<|im_end|>\n", thing);
+    snprintf(t->text[t->count], TALK_TEXT, "%s%s", question, answer);
+    t->tokens[t->count] = llm_encode(t->m, t->text[t->count], t->ids,
+                                     llm_capacity(t->m));
+    talk_room(t, head, t->tokens[t->count]);
+    talk_fed(t, question);
+    const int32_t got = best_thing(t, things);
+    printf("recall %3d ctx %5d back %3d %s want %s got %s %s\n", turn,
+           llm_position(t->m), turn - f->last, name, thing,
+           things->item[got], f->told >= t->first ? "kept" : "dropped");
+    talk_fed(t, answer);
+    t->count++;
+    return got == f->thing;
+}
+
+static void names_shuffle(struct list * names, uint64_t * random) {
+    for (int32_t i = names->count - 1; i > 0; i--) {
+        const int32_t j = below(random, i + 1);
+        const char * name = names->item[i];
+        names->item[i] = names->item[j];
+        names->item[j] = name;
+    }
+}
+
+static bool recall(struct talk * t, const struct list * names,
+                   const struct list * things, int32_t turns) {
+    static const char head[] = "<|im_start|>system\nI will tell you what "
+        "people have. Reply " THUMB " to facts. When I ask what someone "
+        "has, reply with one word: the thing.<|im_end|>\n";
+    struct fact facts[TALK_TURNS] = { 0 };
+    int32_t right[2] = { 0, 0 };
+    int32_t asked[2] = { 0, 0 };
+    char text[TALK_TEXT];
+    uint64_t random = 1;
+    t->base = talk_fed(t, head);
+    for (int32_t turn = 1; t->base > 0 && turn <= turns; turn++) {
+        struct fact * said = &facts[turn - 1];
+        *said = (struct fact){ .name = turn - 1, .last = turn,
+                               .thing = below(&random, things->count) };
+        fact_say(text, names, things, said, &random);
+        said->told = t->count;
+        talk_lay(t, head, text);
+        struct fact * f = &facts[fact_asked(&random, facts, turn, turn)];
+        const bool got = fact_ask(t, head, names, things, f, turn);
+        const bool kept = f->told >= t->first;
+        right[kept] += got ? 1 : 0;
+        asked[kept]++;
+        f->told = t->count - 1;
+        f->last = turn;
+    }
+    printf("recall window %d: kept %d/%d, dropped %d/%d, shifts %d\n",
+           t->window, right[1], asked[1], right[0], asked[0], t->shifts);
+    return asked[1] > 0 && right[1] * 10 >= asked[1] * 7 &&
+           right[0] * 10 <= asked[0] * 2;
+}
+
+static bool capital_named(const char * text, const char * capital) {
+    const char * form = capital;
+    bool found = false;
+    while (!found && *form != 0) {
+        const size_t length = strcspn(form, "|");
+        size_t at = 0;
+        while (text[at] != 0 &&
+               (strncasecmp(text + at, form, length) != 0 ||
+                (at > 0 && isalnum((unsigned char)text[at - 1])))) {
+            at++;
+        }
+        found = text[at] != 0;
+        form += length + (form[length] == '|' ? 1 : 0);
+    }
+    return found;
+}
+
+static bool capital_ask(struct talk * t, const char * country,
+                        const char * capital) {
+    const char * roles[2 * ARRAY(words_capitals) + 2] = { "system" };
+    const char * contents[2 * ARRAY(words_capitals) + 2] = {
+        "You are a helpful assistant. Today is 2026-12-25." };
+    struct collect said = { 0 };
+    const struct llm_reply r = greedy_reply(&said, TALK_LIMIT);
+    int32_t count = 1;
+    snprintf(t->text[TALK_TURNS + t->count], TALK_TEXT, "What is the "
+             "capital of %s? Answer in two short sentences.", country);
+    oldest_dropped(t, llm_encode(t->m, t->text[TALK_TURNS + t->count],
+                                 t->ids, TALK_SPARE) + TALK_SPARE);
+    for (int32_t i = t->first; i <= t->count; i++) {
+        roles[count] = "user";
+        contents[count] = t->text[TALK_TURNS + i];
+        roles[count + 1] = "assistant";
+        contents[count + 1] = t->text[i];
+        count += 2;
+    }
+    const int32_t before = talk_used(t);
+    const int32_t made = llm_chat(t->m, roles, contents, count - 1, &r);
+    const bool right = made > 0 && said.text.data != NULL &&
+                       capital_named(said.text.data, capital);
+    snprintf(t->text[t->count], TALK_TEXT, "%s",
+             said.text.data != NULL ? said.text.data : "");
+    t->tokens[t->count] = llm_position(t->m) - before;
+    printf("capital %2d ctx %5d gap %5d %s %s\n", t->count + 1,
+           llm_position(t->m), t->m->gap, right ? "right" : "WRONG", country);
+    t->count++;
+    free(said.text.data);
+    return right;
+}
+
+static bool capitals(struct talk * t) {
+    int32_t right = 0;
+    for (int32_t i = 0; i < ARRAY(words_capitals); i++) {
+        right += capital_ask(t, words_capitals[i][0], words_capitals[i][1]) ?
+                 1 : 0;
+    }
+    printf("capitals window %d context %d: %d/%d right, shifts %d, gap %d\n",
+           t->window, llm_capacity(t->m), right, ARRAY(words_capitals),
+           t->shifts, t->m->gap);
+    return right * 9 >= ARRAY(words_capitals) * 8;
+}
+
+static int32_t talk_run(const char * path, int32_t context, int32_t window,
+                        bool chat, int32_t turns) {
+    struct talk t = { .m = llm_open(path, context), .window = window };
+    t.ids = malloc(TALK_CONTEXT * sizeof(int32_t));
+    t.text = calloc(2 * TALK_TURNS, TALK_TEXT);
+    t.tokens = calloc(2 * TALK_TURNS, sizeof(int32_t));
+    t.logits = t.m != NULL ? malloc((size_t)llm_vocab(t.m) * sizeof(float)) :
+               NULL;
+    struct list names = { 0 };
+    struct list things = { 0 };
+    const bool ready = t.logits != NULL && t.ids != NULL && t.text != NULL &&
+                       t.tokens != NULL;
+    if (ready && !chat) {
+        names = words_kept(&t, words_names, ARRAY(words_names), false);
+        things = words_kept(&t, words_things, ARRAY(words_things), true);
+        uint64_t random = 7;
+        names_shuffle(&names, &random);
+        printf("recall: %d names and %d things of one token\n", names.count,
+               things.count);
+    }
+    const int32_t asked = turns < names.count ? turns : names.count;
+    const bool scored = ready && (chat ? capitals(&t) :
+                        things.count > 1 && recall(&t, &names, &things,
+                                                   asked));
+    const int32_t reached = scored ? talk_used(&t) : 0;
+    free(names.item);
+    free(things.item);
+    free(t.logits);
+    free(t.ids);
+    free(t.text);
+    free(t.tokens);
+    llm_close(t.m);
+    return reached;
+}
+
+static int32_t window_of(int32_t reached) {
+    const int32_t third = reached / 3 / 128 * 128;
+    return third > 512 ? third : 512;
+}
+
+static int32_t talks_run(const char * path) {
+    const int32_t told = talk_run(path, TALK_CONTEXT, TALK_CONTEXT, false,
+                                  TALK_TURNS);
+    const int32_t asked = told > 0 ?
+        talk_run(path, TALK_CONTEXT, window_of(told), false, TALK_TURNS) : 0;
+    const int32_t chatted = talk_run(path, TALK_CONTEXT, TALK_CONTEXT, true,
+                                     0);
+    const int32_t exact = chatted > 0 ?
+        talk_run(path, TALK_CONTEXT, window_of(chatted), true, 0) : 0;
+    const int32_t soft = chatted > 0 ?
+        talk_run(path, window_of(chatted), TALK_CONTEXT, true, 0) : 0;
+    return told > 0 && asked > 0 && chatted > 0 && exact > 0 && soft > 0 ?
+           0 : 1;
+}
+
 int main(int argc, const char * argv[]) {
     const char * path = argc > 1 ? argv[1] : "";
+    const bool full = argc > 2 && strcmp(argv[2], "--full") == 0;
     const int32_t failed = units_run() + model_run(path, false) +
-                           model_run(path, true);
+                           model_run(path, true) +
+                           (full ? talks_run(path) : 0);
     printf("tests: %d failed\n", failed);
     return failed == 0 ? 0 : 1;
 }

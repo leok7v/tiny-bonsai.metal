@@ -14,6 +14,7 @@ bonsai.metal   PTQ1_0 + Qwen3.5 GDN/Attention/Hadamard kernels + ICB encoder
 bonsai4.metal  the same kernels with the Metal 4 tensor prefill
 bonsai.swift   SwiftUI app for macOS and iOS
 tests.c        tests; it includes bonsai.c
+words.h        the word lists of the long talks of the tests
 Makefile       CLI, macOS app, iOS install/bench, Xcode generation
 project.yml    XcodeGen spec (macOS + iOS)
 ```
@@ -26,6 +27,7 @@ a library.
 ```sh
 make check                    # builds bonsai + bonsai.metallib, runs smoke tests
 make test                     # tests.c: sampler, parser, chat, thought, state cache
+make test-full                # adds the long talks, recall and capitals, with cuts
 ./bonsai Ternary-Bonsai-2-2B-PTQ1_0.gguf --prompt "What is the capital of France?"
 ./bonsai Ternary-Bonsai-2-2B-PTQ1_0.gguf --prompt "17 * 23?" --think 200
 ./bonsai Ternary-Bonsai-2-2B-PTQ1_0.gguf --bench --rounds 3
@@ -40,6 +42,10 @@ reply holds the thought up to `</think>`. `think_soft` closes the thought at
 the first new line after that many tokens, `think_hard` at that many.
 `llm_state_save` and `llm_state_load` keep a long prefix in a file, so a
 later prompt that starts with it does not read it again.
+
+A chat that outgrows the context drops its oldest exchanges and goes on. The
+system message and the last question stay. `llm_state_load` refuses a file
+that an older build saved.
 
 ## Xcode project (macOS and iOS)
 

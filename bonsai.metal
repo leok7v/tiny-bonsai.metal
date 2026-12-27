@@ -58,7 +58,7 @@ struct Op {
 struct RunState {
     uint pos;
     uint rows;
-    uint pad0;
+    uint gap;
     uint pad1;
 };
 
@@ -1027,7 +1027,7 @@ kernel void k_rope(OP_ARGS, uint gid [[thread_position_in_grid]]) {
         const uint i = r % hf;
         const uint hoff = n * nH * hd + h * hd;
         const float freq = pow(op.f0, -2.0f * (float)i / (float)nRot);
-        const float ang = (float)(run.pos + n) * freq;
+        const float ang = (float)(run.pos + run.gap + n) * freq;
         const float c = cos(ang);
         const float s = sin(ang);
         const float p = x[hoff + i];
