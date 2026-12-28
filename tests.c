@@ -345,10 +345,19 @@ static bool chat_answers_simple_questions(struct model * t) {
            answered(t->m, "What is the capital of France?", "Paris");
 }
 
+static bool fed_starts(const struct llm * m, const char * const * roles,
+                       const char * const * contents, int32_t count) {
+    struct bytes next = { 0 };
+    chat_prompt(&next, roles, contents, count, false);
+    const bool prefix = m->fed.len < next.len &&
+                        memcmp(m->fed.data, next.data, m->fed.len) == 0;
+    free(next.data);
+    return prefix;
+}
+
 static bool chat_reuses_the_prefix_of_a_follow_up(struct model * t) {
     struct collect c = { 0 };
     struct collect d = { 0 };
-    struct bytes next = { 0 };
     const struct llm_reply r = greedy_reply(&c, 48);
     const struct llm_reply s = greedy_reply(&d, 48);
     const char * roles[] = { "user", "assistant", "user" };
@@ -357,10 +366,7 @@ static bool chat_reuses_the_prefix_of_a_follow_up(struct model * t) {
     llm_reset(t->m);
     const bool first = llm_chat(t->m, roles, contents, 1, &r) > 0;
     contents[1] = c.text.data;
-    chat_prompt(&next, roles, contents, 3, false);
-    const bool prefix = first && t->m->fed.len < next.len &&
-                        memcmp(t->m->fed.data, next.data,
-                               t->m->fed.len) == 0;
+    const bool prefix = first && fed_starts(t->m, roles, contents, 3);
     const int32_t before = llm_position(t->m);
     const bool second = prefix &&
                         llm_chat(t->m, roles, contents, 3, &s) > 0 &&
@@ -368,7 +374,6 @@ static bool chat_reuses_the_prefix_of_a_follow_up(struct model * t) {
                         strstr(d.text.data, "Berlin") != NULL;
     free(c.text.data);
     free(d.text.data);
-    free(next.data);
     return second;
 }
 
@@ -469,6 +474,26 @@ static bool think_budget_closes_and_answers(struct model * t) {
                         strstr(answer, "</think>") == NULL;
     free(c.text.data);
     return closed;
+}
+
+static bool thought_stays_read_in_a_follow_up(struct model * t) {
+    struct collect c = { 0 };
+    struct collect d = { 0 };
+    struct llm_reply r = greedy_reply(&c, 64);
+    const struct llm_reply s = greedy_reply(&d, 8);
+    const char * roles[] = { "user", "assistant", "user" };
+    const char * contents[] = { "What is 17 * 23?", "", "Thanks." };
+    r.think = true;
+    r.think_hard = 24;
+    llm_reset(t->m);
+    const bool first = llm_chat(t->m, roles, contents, 1, &r) > 0;
+    contents[1] = c.text.data ? c.text.data : "";
+    const bool thought = first && strstr(contents[1], "</think>") != NULL;
+    const bool kept = thought && fed_starts(t->m, roles, contents, 3) &&
+                      llm_chat(t->m, roles, contents, 3, &s) > 0;
+    free(c.text.data);
+    free(d.text.data);
+    return kept;
 }
 
 static bool state_save(struct model * t, const char * path) {
@@ -776,6 +801,43 @@ static bool chat_outgrows_the_context(struct model * t) {
     return loaded;
 }
 
+static void words_into(char * text, size_t size, const char * word,
+                       int32_t count) {
+    size_t at = 0;
+    for (int32_t i = 0; i < count && at + strlen(word) + 1 < size; i++) {
+        at += (size_t)snprintf(text + at, size - at, "%s ", word);
+    }
+    text[at] = 0;
+}
+
+static bool long_message_cuts_every_old_exchange(struct model * t) {
+    enum { SMALL_CONTEXT = 256 };
+    struct llm * m = llm_open(t->path, SMALL_CONTEXT);
+    char old[512];
+    char last[1024];
+    struct collect said[3] = { { 0 }, { 0 }, { 0 } };
+    const struct llm_reply first = greedy_reply(&said[0], 4);
+    const struct llm_reply second = greedy_reply(&said[1], 4);
+    const struct llm_reply third = greedy_reply(&said[2], 4);
+    const char * roles[] = { "user", "assistant", "user", "assistant",
+                             "user" };
+    const char * contents[] = { old, "", old, "", last };
+    words_into(old, sizeof old, "apple", 60);
+    words_into(last, sizeof last, "pear", 170);
+    const bool told = m && llm_chat(m, roles, contents, 1, &first) > 0;
+    contents[1] = said[0].text.data ? said[0].text.data : "";
+    const bool again = told && llm_chat(m, roles, contents, 3, &second) > 0;
+    contents[3] = said[1].text.data ? said[1].text.data : "";
+    const int32_t gap = again ? m->gap : -1;
+    const bool cut = again && llm_chat(m, roles, contents, 5, &third) > 0 &&
+                     gap == 0 && m->gap > 0;
+    free(said[0].text.data);
+    free(said[1].text.data);
+    free(said[2].text.data);
+    llm_close(m);
+    return cut;
+}
+
 struct placed {
     struct collect said;
     struct llm * m;
@@ -788,7 +850,7 @@ static bool placed_sink(void * context, const char * text, int32_t length) {
     return collect_sink(&p->said, text, length);
 }
 
-static bool reply_runs_past_the_context(struct model * t) {
+static bool reply_runs_past_the_context_and_closes_its_turn(struct model * t) {
     enum { SMALL_CONTEXT = 128, LONG = 120 };
     struct llm * m = llm_open(t->path, SMALL_CONTEXT);
     struct collect first = { 0 };
@@ -806,7 +868,7 @@ static bool reply_runs_past_the_context(struct model * t) {
     const int32_t made = said ? llm_chat(m, roles, contents, 3, &long_reply) :
                          0;
     const bool ran = made + second.first > SMALL_CONTEXT + 1 &&
-                     m->position <= SMALL_CONTEXT;
+                     m->position <= SMALL_CONTEXT && m->fed.len > 0;
     free(first.text.data);
     free(second.said.text.data);
     llm_close(m);
@@ -858,6 +920,8 @@ static const struct check checks[] = {
     { "refused chat keeps the old chat", refused_chat_keeps_the_old_chat },
     { "chat inside a reply is refused", chat_inside_a_reply_is_refused },
     { "think budget closes and answers", think_budget_closes_and_answers },
+    { "thought stays read in a follow up",
+      thought_stays_read_in_a_follow_up },
     { "state load resumes the same text", state_load_resumes_the_same_text },
     { "state load refuses and keeps the model",
       state_load_refuses_and_keeps_the_model },
@@ -872,7 +936,10 @@ static const struct check checks[] = {
     { "feed refuses a position past the context",
       feed_refuses_a_position_past_the_context },
     { "chat outgrows the context", chat_outgrows_the_context },
-    { "reply runs past the context", reply_runs_past_the_context },
+    { "long message cuts every old exchange",
+      long_message_cuts_every_old_exchange },
+    { "reply runs past the context and closes its turn",
+      reply_runs_past_the_context_and_closes_its_turn },
     { "older state is refused", older_state_is_refused }
 };
 
